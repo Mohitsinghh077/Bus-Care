@@ -1,0 +1,208 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  PASSENGER
+  TRANSPORT_OFFICER
+  DEPOT_MANAGER
+  RESPONSE_TEAM
+  SUPER_ADMIN
+}
+
+enum IncidentStatus {
+  RECEIVED
+  UNDER_REVIEW
+  VERIFIED
+  ASSIGNED_TO_DEPOT
+  TEAM_ASSIGNED
+  ASSISTANCE_DISPATCHED
+  RESOLVED
+  REJECTED
+}
+
+enum IncidentPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum SyncStatus {
+  PENDING_SYNC
+  SYNCED
+}
+
+model TransportDepartment {
+  id          String     @id @default(cuid())
+  name        String
+  code        String     @unique
+  region      String
+  hotline     String
+  isSimulated Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  depots      Depot[]
+  users       User[]
+  incidents   Incident[]
+}
+
+model Depot {
+  id            String               @id @default(cuid())
+  name          String
+  code          String               @unique
+  city          String
+  address       String
+  departmentId  String
+  department    TransportDepartment  @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  createdAt     DateTime             @default(now())
+  teams         ResponseTeam[]
+  users         User[]
+  incidents     Incident[]
+  assignments   IncidentAssignment[]
+
+  @@index([departmentId])
+}
+
+model ResponseTeam {
+  id            String               @id @default(cuid())
+  name          String
+  code          String               @unique
+  vehicleNumber String
+  contactPhone  String
+  specialty     String
+  status        String               @default("AVAILABLE")
+  depotId       String
+  depot         Depot                @relation(fields: [depotId], references: [id], onDelete: Cascade)
+  createdAt     DateTime             @default(now())
+  users         User[]
+  incidents     Incident[]
+  assignments   IncidentAssignment[]
+
+  @@index([depotId])
+}
+
+model User {
+  id             String               @id @default(cuid())
+  name           String
+  email          String               @unique
+  password       String
+  role           Role                 @default(PASSENGER)
+  departmentId   String?
+  department     TransportDepartment? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  depotId        String?
+  depot          Depot?               @relation(fields: [depotId], references: [id], onDelete: SetNull)
+  responseTeamId String?
+  responseTeam   ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
+  createdAt      DateTime             @default(now())
+  incidents      Incident[]
+  assignments    IncidentAssignment[]
+  activities     IncidentActivity[]
+
+  @@index([email])
+  @@index([role])
+  @@index([depotId])
+}
+
+model Incident {
+  id             String               @id @default(cuid())
+  incidentCode   String               @unique
+  userId         String?
+  user           User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
+  busNumber      String?
+  routeNumber    String?
+  location           String
+  latitude           Float?
+  longitude          Float?
+  locationAccuracy   Int?
+  locationCapturedAt DateTime?
+  emergencyType  String
+  description    String
+  passengerCount Int?
+  contactNumber  String
+  priority       IncidentPriority     @default(MEDIUM)
+  status         IncidentStatus       @default(RECEIVED)
+  syncStatus     SyncStatus           @default(SYNCED)
+  escalated      Boolean              @default(false)
+  departmentId   String?
+  department     TransportDepartment? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  depotId        String?
+  depot          Depot?               @relation(fields: [depotId], references: [id], onDelete: SetNull)
+  responseTeamId String?
+  responseTeam   ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  assignments    IncidentAssignment[]
+  activities     IncidentActivity[]
+  notifications  Notification[]
+
+  @@index([userId])
+  @@index([status])
+  @@index([priority])
+  @@index([departmentId])
+  @@index([depotId])
+  @@index([responseTeamId])
+  @@index([createdAt])
+}
+
+model IncidentAssignment {
+  id             String               @id @default(cuid())
+  incidentId     String
+  incident       Incident             @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  assignedById   String
+  assignedBy     User                 @relation(fields: [assignedById], references: [id], onDelete: Cascade)
+  departmentId   String?
+  depotId        String?
+  depot          Depot?               @relation(fields: [depotId], references: [id], onDelete: SetNull)
+  responseTeamId String?
+  responseTeam   ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
+  notes          String?
+  createdAt      DateTime             @default(now())
+
+  @@index([incidentId])
+  @@index([depotId])
+  @@index([responseTeamId])
+}
+
+model IncidentActivity {
+  id         String          @id @default(cuid())
+  incidentId String
+  incident   Incident        @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  actorId    String?
+  actor      User?           @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actorName  String
+  actorRole  String
+  action     String
+  fromStatus IncidentStatus?
+  toStatus   IncidentStatus
+  notes      String?
+  createdAt  DateTime        @default(now())
+
+  @@index([incidentId])
+  @@index([createdAt])
+}
+
+model Notification {
+  id            String   @id @default(cuid())
+  title         String
+  message       String
+  type          String
+  incidentId    String?
+  incident      Incident? @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  incidentCode  String?
+  targetRole    Role?
+  targetUserId  String?
+  targetDepotId String?
+  targetTeamId  String?
+  readByUserIds String[] @default([])
+  createdAt     DateTime @default(now())
+
+  @@index([targetRole])
+  @@index([targetUserId])
+  @@index([targetDepotId])
+  @@index([createdAt])
+}

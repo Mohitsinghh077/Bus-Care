@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BusCare — Offline Mode</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #f8fafc;
+        color: #101c35;
+        display: flex;
+        min-height: 100vh;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .card {
+        max-width: 440px;
+        background: #ffffff;
+        border-radius: 20px;
+        padding: 32px;
+        box-shadow: 0 20px 50px rgba(16, 28, 53, 0.08);
+        border: 1px solid #e2e8f0;
+        text-align: center;
+      }
+      .badge {
+        display: inline-block;
+        background: #fff7ed;
+        color: #c2410c;
+        font-weight: 700;
+        font-size: 12px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        margin-bottom: 16px;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 22px;
+      }
+      p {
+        color: #475569;
+        font-size: 14px;
+        line-height: 1.6;
+        margin-bottom: 24px;
+      }
+      .btn {
+        display: inline-block;
+        background: #ef4444;
+        color: #ffffff;
+        text-decoration: none;
+        font-weight: 600;
+        padding: 12px 22px;
+        border-radius: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="badge">Offline Mode Active</div>
+      <h1>You are currently offline</h1>
+      <p>
+        BusCare works offline for emergency reporting. Open the SOS form to submit a breakdown or emergency—your report is saved locally and syncs automatically once connectivity returns.
+      </p>
+      <a class="btn" href="/report">Open Emergency SOS Form</a>
+    </div>
+  </body>
+</html>
