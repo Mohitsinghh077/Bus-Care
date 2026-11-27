@@ -557,8 +557,13 @@ export function AppShell({ user, children }: AppShellProps) {
                   <span className="block text-xs font-semibold text-[#101C35]">
                     {user.name}
                   </span>
-                  <span className="block text-[10px] font-medium text-slate-500">
-                    {formatRoleTitle(user.role)}
+                  <span className="flex items-center gap-1.5 text-[10px] font-medium text-slate-500">
+                    <span>{formatRoleTitle(user.role)}</span>
+                    {user.isDemo && (
+                      <span className="rounded bg-amber-100 px-1 py-0.2 text-[9px] font-bold uppercase text-amber-800">
+                        Demo Account
+                      </span>
+                    )}
                   </span>
                 </span>
               </Link>

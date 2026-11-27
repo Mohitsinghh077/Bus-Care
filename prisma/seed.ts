@@ -66,63 +66,98 @@ async function main() {
 
   const mohit = await prisma.user.upsert({
     where: { email: "mohit@buscare.app" },
-    update: {},
+    update: {
+      isDemo: true,
+      isActive: true,
+    },
     create: {
-      name: "Mohit Sharma",
+      id: "usr_mohit_demo",
+      fullName: "Mohit Sharma",
       email: "mohit@buscare.app",
-      password: passengerHash,
+      phone: "+91 98765 43210",
+      passwordHash: passengerHash,
       role: "PASSENGER",
+      isActive: true,
+      isDemo: true,
     },
   });
 
   await prisma.user.upsert({
     where: { email: "officer@transport.buscare.app" },
-    update: {},
+    update: {
+      isDemo: true,
+      isActive: true,
+    },
     create: {
-      name: "Arvind Verma (Transport Officer)",
+      id: "usr_transport_officer",
+      fullName: "Arvind Verma (Transport Officer)",
       email: "officer@transport.buscare.app",
-      password: officerHash,
+      phone: "+91 98450 80001",
+      passwordHash: officerHash,
       role: "TRANSPORT_OFFICER",
       departmentId: dept.id,
+      isActive: true,
+      isDemo: true,
     },
   });
 
   await prisma.user.upsert({
     where: { email: "depot.central@transport.buscare.app" },
-    update: {},
+    update: {
+      isDemo: true,
+      isActive: true,
+    },
     create: {
-      name: "Vikram Nair (Central Depot Mgr)",
+      id: "usr_depot_central",
+      fullName: "Vikram Nair (Central Depot Mgr)",
       email: "depot.central@transport.buscare.app",
-      password: depotHash,
+      phone: "+91 98450 80002",
+      passwordHash: depotHash,
       role: "DEPOT_MANAGER",
       departmentId: dept.id,
       depotId: centralDepot.id,
+      isActive: true,
+      isDemo: true,
     },
   });
 
   await prisma.user.upsert({
     where: { email: "team.alpha@transport.buscare.app" },
-    update: {},
+    update: {
+      isDemo: true,
+      isActive: true,
+    },
     create: {
-      name: "Alpha-1 Field Lead",
+      id: "usr_team_alpha",
+      fullName: "Alpha-1 Field Lead",
       email: "team.alpha@transport.buscare.app",
-      password: teamHash,
+      phone: "+91 98450 90001",
+      passwordHash: teamHash,
       role: "RESPONSE_TEAM",
       departmentId: dept.id,
       depotId: centralDepot.id,
       responseTeamId: teamAlpha.id,
+      isActive: true,
+      isDemo: true,
     },
   });
 
   await prisma.user.upsert({
     where: { email: "admin@buscare.app" },
-    update: {},
+    update: {
+      isDemo: true,
+      isActive: true,
+    },
     create: {
-      name: "Super Admin",
+      id: "usr_admin_demo",
+      fullName: "Super Admin",
       email: "admin@buscare.app",
-      password: adminHash,
+      phone: "+91 98450 80000",
+      passwordHash: adminHash,
       role: "SUPER_ADMIN",
       departmentId: dept.id,
+      isActive: true,
+      isDemo: true,
     },
   });
 
@@ -149,7 +184,7 @@ async function main() {
     },
   });
 
-  console.log("BusCare Transport Department PostgreSQL database seeded.");
+  console.log("BusCare PostgreSQL database seeded idempotently for all 5 roles.");
 }
 
 main()

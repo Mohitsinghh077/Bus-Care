@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { cookies, headers } from "next/headers";
 import {
@@ -18,6 +19,28 @@ export async function verifyPassword(
   return bcrypt.compare(password, hash);
 }
 
+export function hashOpaqueToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+
+export function isSameOriginRequest(request: Request): boolean {
+  const origin = request.headers.get("origin");
+  if (!origin) {
+    return true;
+  }
+  const host =
+    request.headers.get("x-forwarded-host") || request.headers.get("host");
+  if (!host) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === host;
+  } catch {
+    return false;
+  }
+}
+
 async function isHttpsRequest(): Promise<boolean> {
   try {
     const hdrs = await headers();
@@ -29,7 +52,11 @@ async function isHttpsRequest(): Promise<boolean> {
     if (origin) {
       return origin.startsWith("https://");
     }
-    return false;
+    const host = hdrs.get("host") || "";
+    if (host.startsWith("localhost") || host.startsWith("127.0.0.1")) {
+      return false;
+    }
+    return process.env.NODE_ENV === "production";
   } catch {
     return false;
   }
@@ -39,13 +66,16 @@ export async function setSessionCookie(payload: SessionPayload): Promise<void> {
   const token = await signSessionToken(payload);
   const cookieStore = await cookies();
   const secure = await isHttpsRequest();
+  const maxAge = payload.rememberMe
+    ? 60 * 60 * 24 * 30 // 30 days
+    : 60 * 60 * 24; // 24 hours
 
   cookieStore.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: "lax",
     secure,
     path: "/",
-    maxAge: 60 * 60 * 24 * 7, // 7 days
+    maxAge,
   });
 }
 

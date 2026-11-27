@@ -76,7 +76,10 @@ export interface PublicUser {
   id: string;
   name: string;
   email: string;
+  phone?: string | null;
   role: UserRole;
+  isActive?: boolean;
+  isDemo?: boolean;
   departmentId?: string | null;
   depotId?: string | null;
   responseTeamId?: string | null;

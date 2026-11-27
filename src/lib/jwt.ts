@@ -8,6 +8,10 @@ export interface SessionPayload {
   email: string;
   name: string;
   role: UserRole;
+  sessionId?: string;
+  tokenVersion?: number;
+  rememberMe?: boolean;
+  isDemo?: boolean;
   departmentId?: string | null;
   depotId?: string | null;
   responseTeamId?: string | null;
@@ -20,18 +24,24 @@ function getSecretKey(): Uint8Array {
 }
 
 export async function signSessionToken(payload: SessionPayload): Promise<string> {
+  const expiration = payload.rememberMe ? "30d" : "24h";
   return new SignJWT({
     userId: payload.userId,
     email: payload.email,
     name: payload.name,
     role: payload.role,
+    sessionId: payload.sessionId ?? null,
+    tokenVersion:
+      typeof payload.tokenVersion === "number" ? payload.tokenVersion : 0,
+    rememberMe: Boolean(payload.rememberMe),
+    isDemo: Boolean(payload.isDemo),
     departmentId: payload.departmentId ?? null,
     depotId: payload.depotId ?? null,
     responseTeamId: payload.responseTeamId ?? null,
   })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
-    .setExpirationTime("7d")
+    .setExpirationTime(expiration)
     .sign(getSecretKey());
 }
 
@@ -51,6 +61,12 @@ export async function verifySessionToken(
         email: payload.email,
         name: payload.name,
         role: normalizeUserRole(payload.role),
+        sessionId:
+          typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+        tokenVersion:
+          typeof payload.tokenVersion === "number" ? payload.tokenVersion : 0,
+        rememberMe: Boolean(payload.rememberMe),
+        isDemo: Boolean(payload.isDemo),
         departmentId:
           typeof payload.departmentId === "string" ? payload.departmentId : null,
         depotId: typeof payload.depotId === "string" ? payload.depotId : null,

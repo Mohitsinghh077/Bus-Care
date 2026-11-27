@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
+import { hashOpaqueToken } from "./auth";
 import type { SessionPayload } from "./jwt";
 import { prisma } from "./prisma";
 import { publishRealtimeEvent } from "./realtime-bus";
@@ -30,11 +31,35 @@ interface StoredUser {
   id: string;
   name: string;
   email: string;
+  phone?: string | null;
   password: string;
   role: string;
+  isActive?: boolean;
+  isDemo?: boolean;
+  tokenVersion?: number;
   departmentId?: string | null;
   depotId?: string | null;
   responseTeamId?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+interface StoredResetToken {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+  usedAt: string | null;
+  createdAt: string;
+}
+
+interface StoredSession {
+  id: string;
+  userId: string;
+  tokenVersion: number;
+  rememberMe: boolean;
+  expiresAt: string;
+  revokedAt: string | null;
   createdAt: string;
 }
 
@@ -88,6 +113,8 @@ interface FallbackStore {
   assignments: IncidentAssignmentDTO[];
   activities: IncidentActivityDTO[];
   notifications: StoredNotification[];
+  resetTokens?: StoredResetToken[];
+  sessions?: StoredSession[];
 }
 
 const LOCAL_DATA_DIR = path.join(process.cwd(), ".data");
@@ -95,6 +122,7 @@ const TMP_DATA_DIR = path.join(os.tmpdir(), "buscare-data");
 
 const globalForStore = globalThis as unknown as {
   buscareFallbackStore?: FallbackStore;
+  buscareFallbackMtimeMs?: number;
 };
 
 let activeMode: "postgres" | "fallback" | null = null;
@@ -219,16 +247,24 @@ function createInitialSeedData(): FallbackStore {
       id: "usr_mohit_demo",
       name: "Mohit Sharma",
       email: "mohit@buscare.app",
+      phone: "+91 98765 43210",
       password: passengerHash,
       role: "PASSENGER",
+      isActive: true,
+      isDemo: true,
+      tokenVersion: 0,
       createdAt: hoursAgo(720),
     },
     {
       id: "usr_transport_officer",
       name: "Arvind Verma (Transport Officer)",
       email: "officer@transport.buscare.app",
+      phone: "+91 98450 80001",
       password: officerHash,
       role: "TRANSPORT_OFFICER",
+      isActive: true,
+      isDemo: true,
+      tokenVersion: 0,
       departmentId: dept.id,
       createdAt: hoursAgo(850),
     },
@@ -236,8 +272,12 @@ function createInitialSeedData(): FallbackStore {
       id: "usr_depot_central",
       name: "Vikram Nair (Central Depot Mgr)",
       email: "depot.central@transport.buscare.app",
+      phone: "+91 98450 80002",
       password: depotHash,
       role: "DEPOT_MANAGER",
+      isActive: true,
+      isDemo: true,
+      tokenVersion: 0,
       departmentId: dept.id,
       depotId: "depot_central",
       createdAt: hoursAgo(840),
@@ -246,8 +286,12 @@ function createInitialSeedData(): FallbackStore {
       id: "usr_depot_highway",
       name: "Suresh Rao (Highway Depot Mgr)",
       email: "depot.highway@transport.buscare.app",
+      phone: "+91 98450 80003",
       password: depotHash,
       role: "DEPOT_MANAGER",
+      isActive: true,
+      isDemo: true,
+      tokenVersion: 0,
       departmentId: dept.id,
       depotId: "depot_highway",
       createdAt: hoursAgo(835),
@@ -256,8 +300,12 @@ function createInitialSeedData(): FallbackStore {
       id: "usr_team_alpha",
       name: "Alpha-1 Field Lead",
       email: "team.alpha@transport.buscare.app",
+      phone: "+91 98450 90001",
       password: teamHash,
       role: "RESPONSE_TEAM",
+      isActive: true,
+      isDemo: true,
+      tokenVersion: 0,
       departmentId: dept.id,
       depotId: "depot_central",
       responseTeamId: "team_alpha",
@@ -267,8 +315,12 @@ function createInitialSeedData(): FallbackStore {
       id: "usr_admin_demo",
       name: "Super Admin",
       email: "admin@buscare.app",
+      phone: "+91 98450 80000",
       password: adminHash,
       role: "SUPER_ADMIN",
+      isActive: true,
+      isDemo: true,
+      tokenVersion: 0,
       departmentId: dept.id,
       createdAt: hoursAgo(900),
     },
@@ -478,6 +530,8 @@ function createInitialSeedData(): FallbackStore {
     assignments: [],
     activities,
     notifications,
+    resetTokens: [],
+    sessions: [],
   };
 }
 
@@ -509,6 +563,18 @@ function migrateAndRepairStore(raw: Partial<FallbackStore>): {
     const normalized = normalizeUserRole(u.role);
     if (u.role !== normalized) {
       u.role = normalized;
+      changed = true;
+    }
+    if (u.isActive === undefined) {
+      u.isActive = true;
+      changed = true;
+    }
+    if (u.tokenVersion === undefined) {
+      u.tokenVersion = 0;
+      changed = true;
+    }
+    if (u.isDemo === undefined) {
+      u.isDemo = seed.users.some((su) => su.id === u.id);
       changed = true;
     }
   }
@@ -556,6 +622,9 @@ function migrateAndRepairStore(raw: Partial<FallbackStore>): {
     ? raw.notifications
     : ((changed = true), seed.notifications);
 
+  const resetTokens = Array.isArray(raw.resetTokens) ? raw.resetTokens : [];
+  const sessions = Array.isArray(raw.sessions) ? raw.sessions : [];
+
   return {
     store: {
       departments,
@@ -566,19 +635,24 @@ function migrateAndRepairStore(raw: Partial<FallbackStore>): {
       assignments,
       activities,
       notifications,
+      resetTokens,
+      sessions,
     },
     changed,
   };
 }
 
 function readFallbackStore(): FallbackStore {
-  if (globalForStore.buscareFallbackStore) {
-    return globalForStore.buscareFallbackStore;
-  }
-
   const target = getWritableStorePath();
   if (target && fs.existsSync(target.file)) {
     try {
+      const mtimeMs = fs.statSync(target.file).mtimeMs;
+      if (
+        globalForStore.buscareFallbackStore &&
+        globalForStore.buscareFallbackMtimeMs === mtimeMs
+      ) {
+        return globalForStore.buscareFallbackStore;
+      }
       const raw = fs.readFileSync(target.file, "utf8");
       const parsed = JSON.parse(raw) as Partial<FallbackStore>;
       const { store, changed } = migrateAndRepairStore(parsed);
@@ -586,14 +660,21 @@ function readFallbackStore(): FallbackStore {
       if (changed) {
         try {
           fs.writeFileSync(target.file, JSON.stringify(store, null, 2), "utf8");
+          globalForStore.buscareFallbackMtimeMs = fs.statSync(target.file).mtimeMs;
         } catch {
-          // Ignore write failures on ephemeral/read-only filesystems
+          globalForStore.buscareFallbackMtimeMs = mtimeMs;
         }
+      } else {
+        globalForStore.buscareFallbackMtimeMs = mtimeMs;
       }
       return store;
     } catch {
-      // Fall through to clean seed
+      // Fall through to memory/seed
     }
+  }
+
+  if (globalForStore.buscareFallbackStore) {
+    return globalForStore.buscareFallbackStore;
   }
 
   const seed = createInitialSeedData();
@@ -601,6 +682,7 @@ function readFallbackStore(): FallbackStore {
   if (target) {
     try {
       fs.writeFileSync(target.file, JSON.stringify(seed, null, 2), "utf8");
+      globalForStore.buscareFallbackMtimeMs = fs.statSync(target.file).mtimeMs;
     } catch {
       // Ignore write failures on ephemeral/read-only filesystems
     }
@@ -614,6 +696,7 @@ function writeFallbackStore(store: FallbackStore): void {
   if (!target) return;
   try {
     fs.writeFileSync(target.file, JSON.stringify(store, null, 2), "utf8");
+    globalForStore.buscareFallbackMtimeMs = fs.statSync(target.file).mtimeMs;
   } catch {
     // Keep in-memory store intact even if filesystem write fails
   }
@@ -711,13 +794,20 @@ async function ensurePostgresSeeded(): Promise<void> {
     for (const u of seed.users) {
       await prisma.user.upsert({
         where: { email: u.email },
-        update: {},
+        update: {
+          isDemo: Boolean(u.isDemo),
+          isActive: u.isActive !== false,
+        },
         create: {
           id: u.id,
-          name: u.name,
+          fullName: u.name,
           email: u.email,
-          password: u.password,
+          phone: u.phone ?? null,
+          passwordHash: u.password,
           role: normalizeUserRole(u.role),
+          isActive: u.isActive !== false,
+          isDemo: Boolean(u.isDemo),
+          tokenVersion: u.tokenVersion ?? 0,
           departmentId: u.departmentId ?? null,
           depotId: u.depotId ?? null,
           responseTeamId: u.responseTeamId ?? null,
@@ -774,14 +864,19 @@ export async function findUserByEmail(email: string): Promise<StoredUser | null>
     if (!u) return null;
     return {
       id: u.id,
-      name: u.name,
+      name: u.fullName,
       email: u.email,
-      password: u.password,
+      phone: u.phone ?? null,
+      password: u.passwordHash,
       role: u.role,
+      isActive: u.isActive,
+      isDemo: u.isDemo,
+      tokenVersion: u.tokenVersion,
       departmentId: u.departmentId,
       depotId: u.depotId,
       responseTeamId: u.responseTeamId,
       createdAt: u.createdAt.toISOString(),
+      updatedAt: u.updatedAt.toISOString(),
     };
   }
 
@@ -796,12 +891,30 @@ export async function findUserById(
   const mode = await resolveStorageMode();
   if (mode === "postgres") {
     const u = await prisma.user.findUnique({ where: { id } });
-    if (!u) return null;
+    if (!u || !u.isActive) return null;
+    if (
+      sessionFallback &&
+      typeof sessionFallback.tokenVersion === "number" &&
+      u.tokenVersion !== sessionFallback.tokenVersion
+    ) {
+      return null;
+    }
+    if (sessionFallback?.sessionId) {
+      const s = await prisma.userSession.findUnique({
+        where: { id: sessionFallback.sessionId },
+      });
+      if (s && (s.revokedAt !== null || s.expiresAt.getTime() < Date.now())) {
+        return null;
+      }
+    }
     return {
       id: u.id,
-      name: u.name,
+      name: u.fullName,
       email: u.email,
+      phone: u.phone ?? null,
       role: normalizeUserRole(u.role),
+      isActive: u.isActive,
+      isDemo: u.isDemo,
       departmentId: u.departmentId,
       depotId: u.depotId,
       responseTeamId: u.responseTeamId,
@@ -811,11 +924,31 @@ export async function findUserById(
   const store = readFallbackStore();
   const u = store.users.find((user) => user.id === id);
   if (u) {
+    if (u.isActive === false) return null;
+    if (
+      sessionFallback &&
+      typeof sessionFallback.tokenVersion === "number" &&
+      (u.tokenVersion ?? 0) !== sessionFallback.tokenVersion
+    ) {
+      return null;
+    }
+    if (sessionFallback?.sessionId && Array.isArray(store.sessions)) {
+      const s = store.sessions.find((row) => row.id === sessionFallback.sessionId);
+      if (
+        s &&
+        (s.revokedAt !== null || new Date(s.expiresAt).getTime() < Date.now())
+      ) {
+        return null;
+      }
+    }
     return {
       id: u.id,
       name: u.name,
       email: u.email,
+      phone: u.phone ?? null,
       role: normalizeUserRole(u.role),
+      isActive: true,
+      isDemo: Boolean(u.isDemo),
       departmentId: u.departmentId ?? null,
       depotId: u.depotId ?? null,
       responseTeamId: u.responseTeamId ?? null,
@@ -828,6 +961,8 @@ export async function findUserById(
       name: sessionFallback.name,
       email: sessionFallback.email,
       role: normalizeUserRole(sessionFallback.role),
+      isActive: true,
+      isDemo: Boolean(sessionFallback.isDemo),
       departmentId: sessionFallback.departmentId ?? null,
       depotId: sessionFallback.depotId ?? null,
       responseTeamId: sessionFallback.responseTeamId ?? null,
@@ -843,9 +978,12 @@ export async function listUsers(): Promise<PublicUser[]> {
     const rows = await prisma.user.findMany({ orderBy: { createdAt: "desc" } });
     return rows.map((u) => ({
       id: u.id,
-      name: u.name,
+      name: u.fullName,
       email: u.email,
+      phone: u.phone ?? null,
       role: normalizeUserRole(u.role),
+      isActive: u.isActive,
+      isDemo: u.isDemo,
       departmentId: u.departmentId,
       depotId: u.depotId,
       responseTeamId: u.responseTeamId,
@@ -857,7 +995,10 @@ export async function listUsers(): Promise<PublicUser[]> {
     id: u.id,
     name: u.name,
     email: u.email,
+    phone: u.phone ?? null,
     role: normalizeUserRole(u.role),
+    isActive: u.isActive !== false,
+    isDemo: Boolean(u.isDemo),
     departmentId: u.departmentId ?? null,
     depotId: u.depotId ?? null,
     responseTeamId: u.responseTeamId ?? null,
@@ -889,9 +1030,12 @@ export async function updateUserRoleAssignment(
     });
     return {
       id: u.id,
-      name: u.name,
+      name: u.fullName,
       email: u.email,
+      phone: u.phone ?? null,
       role: u.role,
+      isActive: u.isActive,
+      isDemo: u.isDemo,
       departmentId: u.departmentId,
       depotId: u.depotId,
       responseTeamId: u.responseTeamId,
@@ -908,6 +1052,7 @@ export async function updateUserRoleAssignment(
     departmentId: updates.departmentId ?? null,
     depotId: updates.depotId ?? null,
     responseTeamId: updates.responseTeamId ?? null,
+    updatedAt: new Date().toISOString(),
   };
   writeFallbackStore(store);
   const u = store.users[idx];
@@ -915,7 +1060,10 @@ export async function updateUserRoleAssignment(
     id: u.id,
     name: u.name,
     email: u.email,
+    phone: u.phone ?? null,
     role: normalizeUserRole(u.role),
+    isActive: u.isActive !== false,
+    isDemo: Boolean(u.isDemo),
     departmentId: u.departmentId ?? null,
     depotId: u.depotId ?? null,
     responseTeamId: u.responseTeamId ?? null,
@@ -926,6 +1074,7 @@ export async function updateUserRoleAssignment(
 export async function createUser(input: {
   name: string;
   email: string;
+  phone?: string | null;
   passwordHash: string;
   role?: UserRole;
   departmentId?: string | null;
@@ -939,10 +1088,14 @@ export async function createUser(input: {
   if (mode === "postgres") {
     const u = await prisma.user.create({
       data: {
-        name: input.name.trim(),
+        fullName: input.name.trim(),
         email: normalized,
-        password: input.passwordHash,
+        phone: input.phone?.trim() || null,
+        passwordHash: input.passwordHash,
         role,
+        isActive: true,
+        isDemo: false,
+        tokenVersion: 0,
         departmentId: input.departmentId ?? null,
         depotId: input.depotId ?? null,
         responseTeamId: input.responseTeamId ?? null,
@@ -950,9 +1103,12 @@ export async function createUser(input: {
     });
     return {
       id: u.id,
-      name: u.name,
+      name: u.fullName,
       email: u.email,
+      phone: u.phone ?? null,
       role: u.role,
+      isActive: u.isActive,
+      isDemo: u.isDemo,
       departmentId: u.departmentId,
       depotId: u.depotId,
       responseTeamId: u.responseTeamId,
@@ -961,16 +1117,22 @@ export async function createUser(input: {
   }
 
   const store = readFallbackStore();
+  const now = new Date().toISOString();
   const newUser: StoredUser = {
     id: `usr_${crypto.randomBytes(6).toString("hex")}`,
     name: input.name.trim(),
     email: normalized,
+    phone: input.phone?.trim() || null,
     password: input.passwordHash,
     role,
+    isActive: true,
+    isDemo: false,
+    tokenVersion: 0,
     departmentId: input.departmentId ?? null,
     depotId: input.depotId ?? null,
     responseTeamId: input.responseTeamId ?? null,
-    createdAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
   };
   store.users.push(newUser);
   writeFallbackStore(store);
@@ -978,12 +1140,259 @@ export async function createUser(input: {
     id: newUser.id,
     name: newUser.name,
     email: newUser.email,
+    phone: newUser.phone ?? null,
     role: normalizeUserRole(newUser.role),
+    isActive: true,
+    isDemo: false,
     departmentId: newUser.departmentId ?? null,
     depotId: newUser.depotId ?? null,
     responseTeamId: newUser.responseTeamId ?? null,
     createdAt: newUser.createdAt,
   };
+}
+
+export async function createSessionRecord(input: {
+  userId: string;
+  tokenVersion: number;
+  rememberMe: boolean;
+}): Promise<string> {
+  const mode = await resolveStorageMode();
+  const ttlMs = input.rememberMe
+    ? 30 * 24 * 60 * 60 * 1000
+    : 24 * 60 * 60 * 1000;
+  const expiresAt = new Date(Date.now() + ttlMs);
+
+  if (mode === "postgres") {
+    const s = await prisma.userSession.create({
+      data: {
+        userId: input.userId,
+        tokenVersion: input.tokenVersion,
+        rememberMe: input.rememberMe,
+        expiresAt,
+      },
+    });
+    return s.id;
+  }
+
+  const store = readFallbackStore();
+  const id = `sess_${crypto.randomBytes(8).toString("hex")}`;
+  store.sessions = store.sessions || [];
+  store.sessions.unshift({
+    id,
+    userId: input.userId,
+    tokenVersion: input.tokenVersion,
+    rememberMe: input.rememberMe,
+    expiresAt: expiresAt.toISOString(),
+    revokedAt: null,
+    createdAt: new Date().toISOString(),
+  });
+  store.sessions = store.sessions.slice(0, 200);
+  writeFallbackStore(store);
+  return id;
+}
+
+export async function revokeSessionRecord(sessionId?: string): Promise<void> {
+  if (!sessionId) return;
+  const mode = await resolveStorageMode();
+  if (mode === "postgres") {
+    await prisma.userSession
+      .updateMany({
+        where: { id: sessionId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      })
+      .catch(() => {});
+    return;
+  }
+
+  const store = readFallbackStore();
+  if (!Array.isArray(store.sessions)) return;
+  const s = store.sessions.find((row) => row.id === sessionId);
+  if (s && s.revokedAt === null) {
+    s.revokedAt = new Date().toISOString();
+    writeFallbackStore(store);
+  }
+}
+
+export async function createPasswordResetTokenRecord(
+  email: string
+): Promise<{
+  user: PublicUser;
+  rawToken: string;
+  expiresMinutes: number;
+} | null> {
+  const normalized = email.trim().toLowerCase();
+  const expiresMinutes = 20;
+  const expiresAt = new Date(Date.now() + expiresMinutes * 60 * 1000);
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  const tokenHash = hashOpaqueToken(rawToken);
+  const mode = await resolveStorageMode();
+
+  if (mode === "postgres") {
+    const u = await prisma.user.findUnique({ where: { email: normalized } });
+    if (!u || !u.isActive) return null;
+
+    await prisma.passwordResetToken.create({
+      data: {
+        userId: u.id,
+        tokenHash,
+        expiresAt,
+      },
+    });
+
+    return {
+      user: {
+        id: u.id,
+        name: u.fullName,
+        email: u.email,
+        phone: u.phone ?? null,
+        role: normalizeUserRole(u.role),
+        isActive: u.isActive,
+        isDemo: u.isDemo,
+        departmentId: u.departmentId,
+        depotId: u.depotId,
+        responseTeamId: u.responseTeamId,
+        createdAt: u.createdAt.toISOString(),
+      },
+      rawToken,
+      expiresMinutes,
+    };
+  }
+
+  const store = readFallbackStore();
+  const u = store.users.find((row) => row.email.toLowerCase() === normalized);
+  if (!u || u.isActive === false) return null;
+
+  store.resetTokens = store.resetTokens || [];
+  store.resetTokens.unshift({
+    id: `prt_${crypto.randomBytes(6).toString("hex")}`,
+    userId: u.id,
+    tokenHash,
+    expiresAt: expiresAt.toISOString(),
+    usedAt: null,
+    createdAt: new Date().toISOString(),
+  });
+  store.resetTokens = store.resetTokens.slice(0, 100);
+  writeFallbackStore(store);
+
+  return {
+    user: {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      phone: u.phone ?? null,
+      role: normalizeUserRole(u.role),
+      isActive: true,
+      isDemo: Boolean(u.isDemo),
+      departmentId: u.departmentId ?? null,
+      depotId: u.depotId ?? null,
+      responseTeamId: u.responseTeamId ?? null,
+      createdAt: u.createdAt,
+    },
+    rawToken,
+    expiresMinutes,
+  };
+}
+
+export async function inspectResetTokenStatus(rawToken: string): Promise<{
+  valid: boolean;
+  reason?: "INVALID" | "EXPIRED" | "USED";
+}> {
+  const tokenHash = hashOpaqueToken(rawToken.trim());
+  const mode = await resolveStorageMode();
+
+  if (mode === "postgres") {
+    const row = await prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+    });
+    if (!row) return { valid: false, reason: "INVALID" };
+    if (row.usedAt) return { valid: false, reason: "USED" };
+    if (row.expiresAt.getTime() < Date.now()) {
+      return { valid: false, reason: "EXPIRED" };
+    }
+    return { valid: true };
+  }
+
+  const store = readFallbackStore();
+  const row = (store.resetTokens || []).find((t) => t.tokenHash === tokenHash);
+  if (!row) return { valid: false, reason: "INVALID" };
+  if (row.usedAt) return { valid: false, reason: "USED" };
+  if (new Date(row.expiresAt).getTime() < Date.now()) {
+    return { valid: false, reason: "EXPIRED" };
+  }
+  return { valid: true };
+}
+
+export async function consumePasswordResetToken(
+  rawToken: string,
+  newPasswordHash: string
+): Promise<
+  | { ok: true; email: string }
+  | { ok: false; reason: "INVALID" | "EXPIRED" | "USED" }
+> {
+  const tokenHash = hashOpaqueToken(rawToken.trim());
+  const mode = await resolveStorageMode();
+
+  if (mode === "postgres") {
+    const row = await prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+      include: { user: true },
+    });
+    if (!row) return { ok: false, reason: "INVALID" };
+    if (row.usedAt) return { ok: false, reason: "USED" };
+    if (row.expiresAt.getTime() < Date.now()) {
+      return { ok: false, reason: "EXPIRED" };
+    }
+
+    const now = new Date();
+    await prisma.$transaction([
+      prisma.passwordResetToken.update({
+        where: { id: row.id },
+        data: { usedAt: now },
+      }),
+      prisma.user.update({
+        where: { id: row.userId },
+        data: {
+          passwordHash: newPasswordHash,
+          tokenVersion: { increment: 1 },
+        },
+      }),
+      prisma.userSession.updateMany({
+        where: { userId: row.userId, revokedAt: null },
+        data: { revokedAt: now },
+      }),
+    ]);
+
+    return { ok: true, email: row.user.email };
+  }
+
+  const store = readFallbackStore();
+  store.resetTokens = store.resetTokens || [];
+  const row = store.resetTokens.find((t) => t.tokenHash === tokenHash);
+  if (!row) return { ok: false, reason: "INVALID" };
+  if (row.usedAt) return { ok: false, reason: "USED" };
+  if (new Date(row.expiresAt).getTime() < Date.now()) {
+    return { ok: false, reason: "EXPIRED" };
+  }
+
+  const user = store.users.find((u) => u.id === row.userId);
+  if (!user) return { ok: false, reason: "INVALID" };
+
+  const now = new Date().toISOString();
+  row.usedAt = now;
+  user.password = newPasswordHash;
+  user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+  user.updatedAt = now;
+
+  if (Array.isArray(store.sessions)) {
+    for (const s of store.sessions) {
+      if (s.userId === user.id && s.revokedAt === null) {
+        s.revokedAt = now;
+      }
+    }
+  }
+
+  writeFallbackStore(store);
+  return { ok: true, email: user.email };
 }
 
 export async function getTransportDirectory(): Promise<{
@@ -1201,7 +1610,7 @@ export async function listIncidentsForActor(options: {
     const rows = await prisma.incident.findMany({
       where,
       include: {
-        user: { select: { name: true } },
+        user: { select: { fullName: true } },
         department: { select: { name: true } },
         depot: { select: { name: true } },
         responseTeam: { select: { name: true } },
@@ -1209,7 +1618,7 @@ export async function listIncidentsForActor(options: {
         assignments: {
           orderBy: { createdAt: "desc" },
           include: {
-            assignedBy: { select: { name: true } },
+            assignedBy: { select: { fullName: true } },
             depot: { select: { name: true } },
             responseTeam: { select: { name: true } },
           },
@@ -1222,7 +1631,7 @@ export async function listIncidentsForActor(options: {
       id: r.id,
       incidentCode: r.incidentCode,
       userId: r.userId,
-      userName: r.user?.name || null,
+      userName: r.user?.fullName || null,
       busNumber: r.busNumber,
       routeNumber: r.routeNumber,
       location: r.location,
@@ -1252,7 +1661,7 @@ export async function listIncidentsForActor(options: {
         id: asg.id,
         incidentId: asg.incidentId,
         assignedById: asg.assignedById,
-        assignedByName: asg.assignedBy?.name || null,
+        assignedByName: asg.assignedBy?.fullName || null,
         departmentId: asg.departmentId,
         depotId: asg.depotId,
         depotName: asg.depot?.name || null,
@@ -1420,7 +1829,7 @@ export async function createOrDeduplicateIncident(
     const existing = await prisma.incident.findUnique({
       where: { incidentCode },
       include: {
-        user: { select: { name: true } },
+        user: { select: { fullName: true } },
         department: { select: { name: true } },
         depot: { select: { name: true } },
         responseTeam: { select: { name: true } },
@@ -1434,7 +1843,7 @@ export async function createOrDeduplicateIncident(
           id: existing.id,
           incidentCode: existing.incidentCode,
           userId: existing.userId,
-          userName: existing.user?.name || null,
+          userName: existing.user?.fullName || null,
           busNumber: existing.busNumber,
           routeNumber: existing.routeNumber,
           location: existing.location,
@@ -1502,7 +1911,7 @@ export async function createOrDeduplicateIncident(
         },
       },
       include: {
-        user: { select: { name: true } },
+        user: { select: { fullName: true } },
         department: { select: { name: true } },
       },
     });
@@ -1530,7 +1939,7 @@ export async function createOrDeduplicateIncident(
         id: created.id,
         incidentCode: created.incidentCode,
         userId: created.userId,
-        userName: created.user?.name || null,
+        userName: created.user?.fullName || null,
         busNumber: created.busNumber,
         routeNumber: created.routeNumber,
         location: created.location,
@@ -1689,7 +2098,7 @@ export async function transitionIncidentWorkflow(options: {
             : existing.busNumber,
       },
       include: {
-        user: { select: { name: true } },
+        user: { select: { fullName: true } },
         department: { select: { name: true } },
         depot: { select: { name: true } },
         responseTeam: { select: { name: true } },

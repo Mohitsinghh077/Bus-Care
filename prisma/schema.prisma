@@ -52,18 +52,18 @@ model TransportDepartment {
 }
 
 model Depot {
-  id            String               @id @default(cuid())
-  name          String
-  code          String               @unique
-  city          String
-  address       String
-  departmentId  String
-  department    TransportDepartment  @relation(fields: [departmentId], references: [id], onDelete: Cascade)
-  createdAt     DateTime             @default(now())
-  teams         ResponseTeam[]
-  users         User[]
-  incidents     Incident[]
-  assignments   IncidentAssignment[]
+  id           String               @id @default(cuid())
+  name         String
+  code         String               @unique
+  city         String
+  address      String
+  departmentId String
+  department   TransportDepartment  @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  createdAt    DateTime             @default(now())
+  teams        ResponseTeam[]
+  users        User[]
+  incidents    Incident[]
+  assignments  IncidentAssignment[]
 
   @@index([departmentId])
 }
@@ -88,46 +88,14 @@ model ResponseTeam {
 
 model User {
   id             String               @id @default(cuid())
-  name           String
+  fullName       String               @map("name")
   email          String               @unique
-  password       String
+  phone          String?
+  passwordHash   String               @map("password")
   role           Role                 @default(PASSENGER)
-  departmentId   String?
-  department     TransportDepartment? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  depotId        String?
-  depot          Depot?               @relation(fields: [depotId], references: [id], onDelete: SetNull)
-  responseTeamId String?
-  responseTeam   ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
-  createdAt      DateTime             @default(now())
-  incidents      Incident[]
-  assignments    IncidentAssignment[]
-  activities     IncidentActivity[]
-
-  @@index([email])
-  @@index([role])
-  @@index([depotId])
-}
-
-model Incident {
-  id             String               @id @default(cuid())
-  incidentCode   String               @unique
-  userId         String?
-  user           User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
-  busNumber      String?
-  routeNumber    String?
-  location           String
-  latitude           Float?
-  longitude          Float?
-  locationAccuracy   Int?
-  locationCapturedAt DateTime?
-  emergencyType  String
-  description    String
-  passengerCount Int?
-  contactNumber  String
-  priority       IncidentPriority     @default(MEDIUM)
-  status         IncidentStatus       @default(RECEIVED)
-  syncStatus     SyncStatus           @default(SYNCED)
-  escalated      Boolean              @default(false)
+  isActive       Boolean              @default(true)
+  isDemo         Boolean              @default(false)
+  tokenVersion   Int                  @default(0)
   departmentId   String?
   department     TransportDepartment? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
   depotId        String?
@@ -136,9 +104,75 @@ model Incident {
   responseTeam   ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @updatedAt
+  incidents      Incident[]
   assignments    IncidentAssignment[]
   activities     IncidentActivity[]
-  notifications  Notification[]
+  resetTokens    PasswordResetToken[]
+  sessions       UserSession[]
+
+  @@index([email])
+  @@index([role])
+  @@index([depotId])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model UserSession {
+  id           String    @id @default(cuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenVersion Int       @default(0)
+  rememberMe   Boolean   @default(false)
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Incident {
+  id                 String               @id @default(cuid())
+  incidentCode       String               @unique
+  userId             String?
+  user               User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
+  busNumber          String?
+  routeNumber        String?
+  location           String
+  latitude           Float?
+  longitude          Float?
+  locationAccuracy   Int?
+  locationCapturedAt DateTime?
+  emergencyType      String
+  description        String
+  passengerCount     Int?
+  contactNumber      String
+  priority           IncidentPriority     @default(MEDIUM)
+  status             IncidentStatus       @default(RECEIVED)
+  syncStatus         SyncStatus           @default(SYNCED)
+  escalated          Boolean              @default(false)
+  departmentId       String?
+  department         TransportDepartment? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  depotId            String?
+  depot              Depot?               @relation(fields: [depotId], references: [id], onDelete: SetNull)
+  responseTeamId     String?
+  responseTeam       ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  assignments        IncidentAssignment[]
+  activities         IncidentActivity[]
+  notifications      Notification[]
 
   @@index([userId])
   @@index([status])
@@ -150,18 +184,18 @@ model Incident {
 }
 
 model IncidentAssignment {
-  id             String               @id @default(cuid())
+  id             String        @id @default(cuid())
   incidentId     String
-  incident       Incident             @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  incident       Incident      @relation(fields: [incidentId], references: [id], onDelete: Cascade)
   assignedById   String
-  assignedBy     User                 @relation(fields: [assignedById], references: [id], onDelete: Cascade)
+  assignedBy     User          @relation(fields: [assignedById], references: [id], onDelete: Cascade)
   departmentId   String?
   depotId        String?
-  depot          Depot?               @relation(fields: [depotId], references: [id], onDelete: SetNull)
+  depot          Depot?        @relation(fields: [depotId], references: [id], onDelete: SetNull)
   responseTeamId String?
-  responseTeam   ResponseTeam?        @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
+  responseTeam   ResponseTeam? @relation(fields: [responseTeamId], references: [id], onDelete: SetNull)
   notes          String?
-  createdAt      DateTime             @default(now())
+  createdAt      DateTime      @default(now())
 
   @@index([incidentId])
   @@index([depotId])
@@ -187,7 +221,7 @@ model IncidentActivity {
 }
 
 model Notification {
-  id            String   @id @default(cuid())
+  id            String    @id @default(cuid())
   title         String
   message       String
   type          String
@@ -198,8 +232,8 @@ model Notification {
   targetUserId  String?
   targetDepotId String?
   targetTeamId  String?
-  readByUserIds String[] @default([])
-  createdAt     DateTime @default(now())
+  readByUserIds String[]  @default([])
+  createdAt     DateTime  @default(now())
 
   @@index([targetRole])
   @@index([targetUserId])
