@@ -34,6 +34,9 @@ interface BusCareContextValue {
   isOnline: boolean;
   isSyncing: boolean;
   pendingCount: number;
+  failedCount: number;
+  authRequired: boolean;
+  lastSyncError: string | null;
   lastSyncedAt: string | null;
   refreshQueueCount: () => Promise<void>;
   triggerSync: (silent?: boolean) => Promise<number>;
@@ -54,11 +57,14 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [pendingCount, setPendingCount] = useState<number>(0);
+  const [failedCount, setFailedCount] = useState<number>(0);
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const retryAttemptRef = useRef<number>(0);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const authToastShownRef = useRef<boolean>(false);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -70,7 +76,7 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
       setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 5000);
+      }, 6000);
     },
     []
   );
@@ -78,36 +84,57 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
   const refreshQueueCount = useCallback(async () => {
     const pending = await getPendingLocalIncidents();
     setPendingCount(pending.length);
+    setFailedCount(pending.filter((i) => i.syncStatus === "FAILED").length);
+    const needsAuth = pending.some((i) => i.authRequired);
+    setAuthRequired(needsAuth);
+    const errItem = pending.find((i) => i.lastError);
+    setLastSyncError(errItem?.lastError ?? null);
+    if (!needsAuth) {
+      authToastShownRef.current = false;
+    }
   }, []);
 
   const triggerSync = useCallback(
-    async (silent = false): Promise<number> => {
+    async (silent = false, force = false): Promise<number> => {
       const pending = await getPendingLocalIncidents();
       if (pending.length === 0) {
         setPendingCount(0);
+        setFailedCount(0);
+        setAuthRequired(false);
+        setLastSyncError(null);
         return 0;
       }
 
       setIsSyncing(true);
       try {
-        const result = await syncPendingIncidents();
-        setPendingCount(result.remainingPending);
+        const result = await syncPendingIncidents({ force: !silent || force });
+        await refreshQueueCount();
 
         if (result.syncedCount > 0) {
-          retryAttemptRef.current = 0;
           setLastSyncedAt(new Date().toISOString());
           showToast({
             type: "success",
-            title: "Offline Reports Synced",
-            message: `${result.syncedCount} emergency report${
+            title: "Received by Transport Department",
+            message: `${result.syncedCount} emergency SOS report${
               result.syncedCount > 1 ? "s" : ""
-            } uploaded to BusCare.`,
+            } uploaded and confirmed received.`,
+          });
+        } else if (result.authRequired && !authToastShownRef.current) {
+          authToastShownRef.current = true;
+          showToast({
+            type: "warning",
+            title: "Sign In Required to Sync SOS",
+            message:
+              "Your session expired. Saved offline SOS reports remain safely on this device and will upload automatically once you sign in.",
           });
         } else if (!silent && result.remainingPending > 0) {
           showToast({
             type: "warning",
-            title: "Sync Deferred",
-            message: `${result.remainingPending} report(s) safely queued for automatic retry.`,
+            title:
+              result.failedCount > 0
+                ? "Sync Failed – Retrying"
+                : "Pending Synchronization",
+            message: `${result.remainingPending} report(s) safely saved on device for automatic retry.`,
           });
         }
         return result.syncedCount;
@@ -115,10 +142,10 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
         setIsSyncing(false);
       }
     },
-    [showToast]
+    [refreshQueueCount, showToast]
   );
 
-  // Register Service Worker
+  // Register Service Worker & listen for background sync messages
   useEffect(() => {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
 
@@ -131,13 +158,24 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
 
     const handleSwMessage = (event: MessageEvent) => {
       if (event.data?.type === "BUSCARE_SYNC_COMPLETE") {
-        refreshQueueCount();
+        void refreshQueueCount();
         setLastSyncedAt(new Date().toISOString());
         if (event.data.syncedCount > 0) {
           showToast({
             type: "success",
-            title: "Background Sync Completed",
-            message: `${event.data.syncedCount} queued SOS report(s) synced automatically.`,
+            title: "Received by Transport Department",
+            message: `${event.data.syncedCount} queued SOS report(s) synced automatically via background sync.`,
+          });
+        }
+      } else if (event.data?.type === "BUSCARE_SYNC_AUTH_REQUIRED") {
+        void refreshQueueCount();
+        if (!authToastShownRef.current) {
+          authToastShownRef.current = true;
+          showToast({
+            type: "warning",
+            title: "Sign In Required to Sync SOS",
+            message:
+              "Your offline SOS remains saved safely on this device. Sign in to complete upload.",
           });
         }
       }
@@ -149,27 +187,32 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshQueueCount, showToast]);
 
-  // Network listeners + initial queue hydration + automatic retry loop fallback
+  // Network listeners + initial queue hydration + immediate sync on connectivity return
   useEffect(() => {
     if (typeof window === "undefined") return;
 
     let active = true;
     getPendingLocalIncidents().then((pending) => {
-      if (active) setPendingCount(pending.length);
+      if (!active) return;
+      setPendingCount(pending.length);
+      setFailedCount(pending.filter((i) => i.syncStatus === "FAILED").length);
+      setAuthRequired(pending.some((i) => i.authRequired));
+      setLastSyncError(pending.find((i) => i.lastError)?.lastError ?? null);
     });
 
     const handleOnline = async () => {
       const reachable = await checkServerConnectivity();
+      if (!active) return;
       setIsOnline(reachable);
       if (reachable) {
         const pending = await getPendingLocalIncidents();
         if (pending.length > 0) {
-          await triggerSync(true);
+          await triggerSync(true, true);
         } else {
           showToast({
             type: "info",
-            title: "Back Online",
-            message: "Network connection restored.",
+            title: "Online",
+            message: "Internet connection restored.",
           });
         }
       }
@@ -180,24 +223,26 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
       showToast({
         type: "warning",
         title: "Offline Mode Active",
-        message: "SOS reports will be saved locally and synced automatically later.",
+        message:
+          "GPS still works offline via hardware GNSS. SOS reports will save on this device and sync when online.",
       });
     };
 
     const handleVisibility = async () => {
       if (document.visibilityState !== "visible") return;
       const reachable = await checkServerConnectivity();
+      if (!active) return;
       setIsOnline(reachable);
       if (reachable) {
         const pending = await getPendingLocalIncidents();
         if (pending.length > 0) {
-          await triggerSync(true);
+          await triggerSync(true, true);
         }
       }
     };
 
     const handleQueueUpdated = () => {
-      refreshQueueCount();
+      void refreshQueueCount();
     };
 
     window.addEventListener("online", handleOnline);
@@ -205,12 +250,11 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
     document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("buscare:queue-updated", handleQueueUpdated);
 
-    // Initial check & sync on load
     checkServerConnectivity().then((reachable) => {
       if (!active) return;
       setIsOnline(reachable);
       if (reachable) {
-        void triggerSync(true);
+        void triggerSync(true, true);
       }
     });
 
@@ -223,38 +267,70 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshQueueCount, showToast, triggerSync]);
 
-  // Continuous fallback polling loop while pending items exist or while offline
+  // Exponential backoff retry scheduler when pending reports exist, plus lightweight offline health probe
   useEffect(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
+    if (backoffTimerRef.current) {
+      clearTimeout(backoffTimerRef.current);
+      backoffTimerRef.current = null;
     }
 
     if (pendingCount === 0 && isOnline) {
-      retryAttemptRef.current = 0;
       return;
     }
 
     let cancelled = false;
-    const intervalId = setInterval(async () => {
+
+    const scheduleNext = async () => {
       if (cancelled) return;
       const reachable = await checkServerConnectivity();
       if (cancelled) return;
       setIsOnline(reachable);
 
+      let nextDelayMs = 4000;
       if (reachable) {
         const pending = await getPendingLocalIncidents();
-        if (pending.length > 0) {
-          await triggerSync(true);
+        if (pending.length > 0 && !pending.every((p) => p.authRequired)) {
+          setIsSyncing(true);
+          try {
+            const result = await syncPendingIncidents({ force: false });
+            await refreshQueueCount();
+            if (result.syncedCount > 0) {
+              setLastSyncedAt(new Date().toISOString());
+              showToast({
+                type: "success",
+                title: "Received by Transport Department",
+                message: `${result.syncedCount} queued SOS report(s) uploaded automatically.`,
+              });
+            }
+            if (result.nextRetryInMs) {
+              nextDelayMs = result.nextRetryInMs;
+            }
+          } finally {
+            if (!cancelled) setIsSyncing(false);
+          }
         }
       }
-    }, 2000);
+
+      if (!cancelled && (pendingCount > 0 || !reachable)) {
+        backoffTimerRef.current = setTimeout(() => {
+          void scheduleNext();
+        }, nextDelayMs);
+      }
+    };
+
+    const initialWait = isOnline ? 2000 : 4000;
+    backoffTimerRef.current = setTimeout(() => {
+      void scheduleNext();
+    }, initialWait);
 
     return () => {
       cancelled = true;
-      clearInterval(intervalId);
+      if (backoffTimerRef.current) {
+        clearTimeout(backoffTimerRef.current);
+        backoffTimerRef.current = null;
+      }
     };
-  }, [pendingCount, isOnline, triggerSync]);
+  }, [pendingCount, isOnline, refreshQueueCount, showToast]);
 
   return (
     <BusCareContext.Provider
@@ -262,9 +338,12 @@ export function BusCareProvider({ children }: { children: React.ReactNode }) {
         isOnline,
         isSyncing,
         pendingCount,
+        failedCount,
+        authRequired,
+        lastSyncError,
         lastSyncedAt,
         refreshQueueCount,
-        triggerSync,
+        triggerSync: (silent = false) => triggerSync(silent, !silent),
         showToast,
       }}
     >

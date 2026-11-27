@@ -56,8 +56,15 @@ function formatRoleTitle(role: UserRole): string {
 export function AppShell({ user, children }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const { isOnline, isSyncing, pendingCount, triggerSync, showToast } =
-    useBusCare();
+  const {
+    isOnline,
+    isSyncing,
+    pendingCount,
+    failedCount,
+    authRequired,
+    triggerSync,
+    showToast,
+  } = useBusCare();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -382,7 +389,13 @@ export function AppShell({ user, children }: AppShellProps) {
                   }`}
                 />
                 <span>
-                  {isSyncing ? "Syncing..." : `${pendingCount} Pending Sync`}
+                  {isSyncing
+                    ? "Uploading SOS..."
+                    : authRequired
+                    ? `${pendingCount} Sign In to Sync`
+                    : failedCount > 0
+                    ? `${pendingCount} Sync Failed – Retrying`
+                    : `${pendingCount} Pending Sync`}
                 </span>
               </button>
             )}

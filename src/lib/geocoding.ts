@@ -179,6 +179,7 @@ export function isCoordinatePlaceholder(locationText: string): boolean {
   return (
     trimmed.startsWith("GPS Coordinates:") ||
     trimmed === "Place name unavailable" ||
+    trimmed === "Place name unavailable offline" ||
     trimmed.startsWith("Place name unavailable")
   );
 }

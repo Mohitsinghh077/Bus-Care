@@ -172,7 +172,7 @@ export function IncidentDetailClient({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
           <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-1">
             <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-              Location &amp; Coordinates
+              Original GPS &amp; Location
             </span>
             <p className="flex items-start gap-2 font-semibold text-[#101C35]">
               <MapPin className="h-4 w-4 text-[#FF6B35] shrink-0 mt-0.5" />
@@ -184,6 +184,23 @@ export function IncidentDetailClient({
                 ? `Lat ${incident.latitude.toFixed(6)}, Lng ${incident.longitude.toFixed(6)}`
                 : "Exact GPS coordinates not available"}
             </p>
+            {(typeof incident.locationAccuracy === "number" ||
+              incident.locationCapturedAt) && (
+              <p className="font-mono text-[11px] text-slate-500 pl-6">
+                {typeof incident.locationAccuracy === "number"
+                  ? `Accuracy: ±${incident.locationAccuracy}m`
+                  : ""}
+                {typeof incident.locationAccuracy === "number" &&
+                incident.locationCapturedAt
+                  ? " • "
+                  : ""}
+                {incident.locationCapturedAt
+                  ? `GPS Time: ${new Date(
+                      incident.locationCapturedAt
+                    ).toLocaleString()}`
+                  : ""}
+              </p>
+            )}
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-1">

@@ -80,10 +80,23 @@ export function validateIncidentInput(
       ? body.incidentCode.trim()
       : undefined;
 
+  const userId =
+    typeof body.userId === "string" && body.userId.trim().length > 0
+      ? body.userId.trim()
+      : null;
+
+  const clientCreatedAt =
+    typeof body.clientCreatedAt === "string" &&
+    !Number.isNaN(Date.parse(body.clientCreatedAt))
+      ? new Date(body.clientCreatedAt).toISOString()
+      : null;
+
   return {
     valid: true,
     data: {
       incidentCode,
+      userId,
+      clientCreatedAt,
       busNumber,
       routeNumber,
       location,

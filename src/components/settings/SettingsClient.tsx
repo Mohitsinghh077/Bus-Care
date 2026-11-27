@@ -21,7 +21,7 @@ export function SettingsClient({
   user: PublicUser;
   storageMode: "postgres" | "fallback";
 }) {
-  const { isOnline, isSyncing, pendingCount, lastSyncedAt, triggerSync } =
+  const { isOnline, isSyncing, pendingCount, failedCount, authRequired, lastSyncedAt, triggerSync } =
     useBusCare();
   const [localRecords, setLocalRecords] = useState<LocalIncidentRecord[]>([]);
   const [swActive, setSwActive] = useState(false);
@@ -128,7 +128,15 @@ export function SettingsClient({
             className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF6B4A] hover:bg-[#f05635] disabled:opacity-50 py-2.5 text-xs font-semibold text-white transition-colors"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`} />
-            {pendingCount > 0 ? `Sync ${pendingCount} Pending Report(s)` : "All Reports Synced"}
+            {isSyncing
+              ? "Uploading SOS..."
+              : authRequired
+              ? "Sign In Required to Sync Saved SOS"
+              : failedCount > 0
+              ? `Retry ${pendingCount} Queued Report(s) (Sync Failed)`
+              : pendingCount > 0
+              ? `Sync ${pendingCount} Pending Report(s)`
+              : "Received by Transport Department (All Synced)"}
           </button>
         </div>
       </div>

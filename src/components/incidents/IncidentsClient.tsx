@@ -25,6 +25,7 @@ import {
 import {
   formatRelativeTime,
   formatStatusLabel,
+  isUnsyncedStatus,
   WORKFLOW_STATUSES,
   type IncidentDTO,
   type PublicUser,
@@ -106,7 +107,12 @@ export function IncidentsClient({
   const filtered = useMemo(() => {
     return incidents.filter((inc) => {
       if (statusFilter !== "ALL" && inc.status !== statusFilter) return false;
-      if (syncFilter !== "ALL" && inc.syncStatus !== syncFilter) return false;
+      if (syncFilter === "PENDING_SYNC" && !isUnsyncedStatus(inc.syncStatus)) {
+        return false;
+      }
+      if (syncFilter === "SYNCED" && inc.syncStatus !== "SYNCED") {
+        return false;
+      }
       if (search.trim()) {
         const q = search.trim().toLowerCase();
         const matches =
@@ -278,7 +284,7 @@ export function IncidentsClient({
                         <SyncStatusBadge
                           syncStatus={inc.syncStatus}
                           syncing={
-                            isSyncing && inc.syncStatus === "PENDING_SYNC"
+                            isSyncing && isUnsyncedStatus(inc.syncStatus)
                           }
                         />
                       </td>
@@ -322,7 +328,7 @@ export function IncidentsClient({
                   <div className="flex items-center justify-between pt-2 border-t border-slate-100">
                     <SyncStatusBadge
                       syncStatus={inc.syncStatus}
-                      syncing={isSyncing && inc.syncStatus === "PENDING_SYNC"}
+                      syncing={isSyncing && isUnsyncedStatus(inc.syncStatus)}
                     />
                     <button
                       type="button"
@@ -402,7 +408,7 @@ export function IncidentsClient({
               <IncidentStatusBadge status={selected.status} />
               <SyncStatusBadge
                 syncStatus={selected.syncStatus}
-                syncing={isSyncing && selected.syncStatus === "PENDING_SYNC"}
+                syncing={isSyncing && isUnsyncedStatus(selected.syncStatus)}
               />
             </div>
 
@@ -440,22 +446,38 @@ export function IncidentsClient({
 
             <div className="space-y-1.5">
               <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Location
+                Original Location &amp; GPS Coordinates
               </p>
               <div className="flex items-start gap-2 text-sm text-[#101C35]">
                 <MapPin className="h-4 w-4 text-[#FF6B4A] shrink-0 mt-0.5" />
                 <span>{selected.location}</span>
               </div>
               {selected.latitude !== null && selected.longitude !== null && (
-                <a
-                  href={`https://maps.google.com/?q=${selected.latitude},${selected.longitude}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline pl-6"
-                >
-                  Open GPS Pin ({selected.latitude}, {selected.longitude})
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                <div className="pl-6 space-y-1">
+                  <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600">
+                    <span>Lat: {selected.latitude.toFixed(6)}</span>
+                    <span>Lng: {selected.longitude.toFixed(6)}</span>
+                    {typeof selected.locationAccuracy === "number" && (
+                      <span>Acc: ±{selected.locationAccuracy}m</span>
+                    )}
+                  </div>
+                  {selected.locationCapturedAt && (
+                    <p className="text-[11px] font-mono text-slate-500">
+                      GPS Captured:{" "}
+                      {new Date(selected.locationCapturedAt).toLocaleString()}
+                    </p>
+                  )}
+                  <a
+                    href={`https://maps.google.com/?q=${selected.latitude},${selected.longitude}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline"
+                  >
+                    Open GPS Pin ({selected.latitude.toFixed(6)},{" "}
+                    {selected.longitude.toFixed(6)})
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
               )}
             </div>
 
@@ -491,18 +513,44 @@ export function IncidentsClient({
                 ) : null}
               </>
             ) : (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-                Saved locally in browser IndexedDB. Once internet returns, this
-                SOS will automatically sync and reach the Transport Department
-                Portal.
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-1">
+                <p className="font-semibold">
+                  Your SOS has been saved on this device. It has NOT reached the
+                  Transport Department yet.
+                </p>
+                <p>
+                  It is stored safely in IndexedDB and will sync automatically
+                  when internet connectivity returns.
+                </p>
+                {selected.lastError && (
+                  <p className="font-semibold text-red-700 pt-1">
+                    Last sync notice: {selected.lastError}
+                  </p>
+                )}
               </div>
             )}
 
-            <div className="text-xs text-slate-400 flex items-center justify-between pt-2 border-t border-slate-100">
-              <span>
-                Reported: {new Date(selected.createdAt).toLocaleString()}
-              </span>
-              {selected.syncStatus === "PENDING_SYNC" && isOnline && (
+            <div className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <div className="space-y-0.5">
+                <p>
+                  Incident Timestamp:{" "}
+                  <strong className="text-[#101C35]">
+                    {new Date(selected.createdAt).toLocaleString()}
+                  </strong>
+                </p>
+                {selected.syncStatus === "SYNCED" &&
+                  (selected.receivedAt || selected.createdAt) && (
+                    <p>
+                      Dept Received:{" "}
+                      <strong className="text-emerald-700">
+                        {new Date(
+                          selected.receivedAt || selected.createdAt
+                        ).toLocaleString()}
+                      </strong>
+                    </p>
+                  )}
+              </div>
+              {isUnsyncedStatus(selected.syncStatus) && isOnline && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -512,7 +560,7 @@ export function IncidentsClient({
                   }}
                   className="rounded-lg bg-[#FF6B4A] px-3 py-1.5 text-xs font-semibold text-white"
                 >
-                  Sync Now
+                  {selected.syncStatus === "FAILED" ? "Retry Sync" : "Sync Now"}
                 </button>
               )}
             </div>

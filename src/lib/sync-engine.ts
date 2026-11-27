@@ -1,9 +1,13 @@
 import {
   getAllLocalIncidents,
+  getDuePendingLocalIncidents,
+  getNextRetryDelayMs,
   getPendingLocalIncidents,
   localRecordToDTO,
   markLocalIncidentError,
   markLocalIncidentSynced,
+  markLocalIncidentsUploading,
+  resetPendingRetrySchedules,
   saveLocalIncident,
   type LocalIncidentRecord,
 } from "./offline-db";
@@ -13,7 +17,8 @@ import {
 } from "./geocoding";
 import {
   derivePriorityFromEmergencyType,
-  generateIncidentCode,
+  generateIncidentUUID,
+  isUnsyncedStatus,
   type IncidentDTO,
   type IncidentInput,
 } from "./types";
@@ -31,12 +36,16 @@ export interface SyncResult {
   syncedCount: number;
   failedCount: number;
   remainingPending: number;
+  nextRetryInMs: number | null;
+  authRequired: boolean;
+  lastError: string | null;
 }
 
 export interface SubmitSOSResult {
   incident: IncidentDTO;
   mode: "online" | "offline";
   deduplicated?: boolean;
+  authRequired?: boolean;
 }
 
 export async function checkServerConnectivity(): Promise<boolean> {
@@ -77,7 +86,7 @@ function triggerBackgroundSyncRegistration(): void {
         await syncManager.register("buscare-sos-sync");
       }
     } catch {
-      // Background Sync unsupported or blocked; window online/retry fallback handles sync
+      // Background Sync unsupported or blocked; window online/backoff retry fallback handles sync
     }
   })();
 }
@@ -86,7 +95,7 @@ export async function submitSOSReport(
   input: IncidentInput,
   userId: string | null = null
 ): Promise<SubmitSOSResult> {
-  const incidentCode = input.incidentCode || generateIncidentCode();
+  const incidentCode = input.incidentCode || generateIncidentUUID();
   const now = new Date().toISOString();
 
   const localDraft: LocalIncidentRecord = {
@@ -113,37 +122,49 @@ export async function submitSOSReport(
         : null,
     contactNumber: input.contactNumber.trim(),
     priority: derivePriorityFromEmergencyType(input.emergencyType),
-    status: "RECEIVED",
-    syncStatus: "PENDING_SYNC",
+    status: "SAVED_OFFLINE",
+    syncStatus: "PENDING",
     retryCount: 0,
+    nextRetryAt: null,
+    authRequired: false,
+    lastError: null,
+    receivedAt: null,
+    syncedAt: null,
     createdAt: now,
     updatedAt: now,
   };
 
-  // Persist to IndexedDB immediately so data is never lost even on abrupt refresh/crash
+  // Persist to IndexedDB immediately so SOS is never lost on refresh, crash, or offline drop
   await saveLocalIncident(localDraft);
+  dispatchBusCareEvent("buscare:queue-updated");
 
   const isOnline = await checkServerConnectivity();
   if (!isOnline) {
     triggerBackgroundSyncRegistration();
-    dispatchBusCareEvent("buscare:queue-updated");
     return {
       incident: localRecordToDTO(localDraft),
       mode: "offline",
     };
   }
 
+  // Transition local record to UPLOADING while sending
+  await markLocalIncidentsUploading([incidentCode]);
+  dispatchBusCareEvent("buscare:queue-updated");
+
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 9000);
     let res: Response;
     try {
       res = await fetch("/api/incidents", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...input,
           incidentCode,
+          userId,
+          clientCreatedAt: now,
         }),
         signal: controller.signal,
       });
@@ -153,22 +174,47 @@ export async function submitSOSReport(
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        const msg =
+          errData.error ||
+          "Your login session expired. SOS saved safely on this device — sign in to upload.";
+        await markLocalIncidentError(incidentCode, msg, { authRequired: true });
+        triggerBackgroundSyncRegistration();
+        dispatchBusCareEvent("buscare:queue-updated");
+        const latest = (await getAllLocalIncidents()).find(
+          (r) => r.incidentCode === incidentCode
+        );
+        return {
+          incident: localRecordToDTO(latest || localDraft),
+          mode: "offline",
+          authRequired: true,
+        };
+      }
       if (res.status >= 400 && res.status < 500) {
         throw new SOSValidationError(
           errData.error || "Invalid emergency report details."
         );
       }
-      throw new Error("Server temporarily unavailable.");
+      throw new Error(errData.error || "Transport server temporarily unavailable.");
     }
 
     const data = (await res.json()) as {
-      incident: IncidentDTO;
+      incident?: IncidentDTO;
       deduplicated?: boolean;
     };
+    if (!data?.incident?.id || data.incident.syncStatus !== "SYNCED") {
+      throw new Error("Server did not confirm Transport Department receipt.");
+    }
+
     await markLocalIncidentSynced(incidentCode, data.incident);
     dispatchBusCareEvent("buscare:queue-updated");
+    const syncedDto: IncidentDTO = {
+      ...data.incident,
+      receivedAt: data.incident.receivedAt || data.incident.createdAt,
+      syncedAt: new Date().toISOString(),
+    };
     return {
-      incident: data.incident,
+      incident: syncedDto,
       mode: "online",
       deduplicated: data.deduplicated,
     };
@@ -177,27 +223,59 @@ export async function submitSOSReport(
       throw error;
     }
 
-    // Any network drop, timeout, or server outage -> keep safely in IndexedDB for automatic retry
+    // Any network drop, timeout, or server error -> retain in IndexedDB with exponential backoff retry
     await markLocalIncidentError(
       incidentCode,
       error instanceof Error ? error.message : "Network unavailable"
     );
     triggerBackgroundSyncRegistration();
     dispatchBusCareEvent("buscare:queue-updated");
+    const latest = (await getAllLocalIncidents()).find(
+      (r) => r.incidentCode === incidentCode
+    );
     return {
-      incident: localRecordToDTO(localDraft),
+      incident: localRecordToDTO(latest || localDraft),
       mode: "offline",
     };
   }
 }
 
-export async function syncPendingIncidents(): Promise<SyncResult> {
+export async function syncPendingIncidents(options?: {
+  force?: boolean;
+}): Promise<SyncResult> {
   if (syncInFlight) return syncInFlight;
 
   syncInFlight = (async () => {
-    const pending = await getPendingLocalIncidents();
-    if (pending.length === 0) {
-      return { syncedCount: 0, failedCount: 0, remainingPending: 0 };
+    if (options?.force) {
+      await resetPendingRetrySchedules();
+    }
+
+    const allPending = await getPendingLocalIncidents();
+    if (allPending.length === 0) {
+      return {
+        syncedCount: 0,
+        failedCount: 0,
+        remainingPending: 0,
+        nextRetryInMs: null,
+        authRequired: false,
+        lastError: null,
+      };
+    }
+
+    const duePending = options?.force
+      ? allPending
+      : await getDuePendingLocalIncidents();
+
+    if (duePending.length === 0) {
+      const nextRetryInMs = computeNextRetryInMs(allPending);
+      return {
+        syncedCount: 0,
+        failedCount: 0,
+        remainingPending: allPending.length,
+        nextRetryInMs,
+        authRequired: allPending.some((i) => i.authRequired),
+        lastError: allPending.find((i) => i.lastError)?.lastError ?? null,
+      };
     }
 
     const online = await checkServerConnectivity();
@@ -205,17 +283,26 @@ export async function syncPendingIncidents(): Promise<SyncResult> {
       return {
         syncedCount: 0,
         failedCount: 0,
-        remainingPending: pending.length,
+        remainingPending: allPending.length,
+        nextRetryInMs: 4000,
+        authRequired: allPending.some((i) => i.authRequired),
+        lastError: "Waiting for internet connection.",
       };
     }
 
     let syncedCount = 0;
     let failedCount = 0;
+    let authRequired = false;
+    let lastError: string | null = null;
+
+    await markLocalIncidentsUploading(duePending.map((item) => item.incidentCode));
+    dispatchBusCareEvent("buscare:queue-updated");
 
     try {
       const enrichedPending = await Promise.all(
-        pending.map(async (item) => {
+        duePending.map(async (item) => {
           let resolvedLocation = item.location;
+          // Optionally enrich placeholder place name WITHOUT modifying original latitude/longitude/timestamp
           if (
             item.latitude !== null &&
             item.longitude !== null &&
@@ -229,6 +316,7 @@ export async function syncPendingIncidents(): Promise<SyncResult> {
               resolvedLocation = placeName;
               await saveLocalIncident({
                 ...item,
+                syncStatus: "UPLOADING",
                 location: placeName,
                 updatedAt: new Date().toISOString(),
               });
@@ -236,6 +324,8 @@ export async function syncPendingIncidents(): Promise<SyncResult> {
           }
           return {
             incidentCode: item.incidentCode,
+            userId: item.userId,
+            clientCreatedAt: item.createdAt,
             busNumber: item.busNumber,
             routeNumber: item.routeNumber,
             location: resolvedLocation,
@@ -251,58 +341,120 @@ export async function syncPendingIncidents(): Promise<SyncResult> {
         })
       );
 
-      const res = await fetch("/api/incidents/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          incidents: enrichedPending,
-        }),
-      });
-
-      if (!res.ok) {
-        throw new Error(`Sync HTTP ${res.status}`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      let res: Response;
+      try {
+        res = await fetch("/api/incidents/sync", {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            incidents: enrichedPending,
+          }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
       }
 
-      const data = (await res.json()) as {
-        synced: Array<{ incident: IncidentDTO; deduplicated?: boolean }>;
-        failed: Array<{ incidentCode: string | null; error: string }>;
-      };
-
-      for (const entry of data.synced || []) {
-        await markLocalIncidentSynced(entry.incident.incidentCode, entry.incident);
-        syncedCount += 1;
-      }
-
-      for (const fail of data.failed || []) {
-        if (fail.incidentCode) {
-          await markLocalIncidentError(fail.incidentCode, fail.error);
+      if (res.status === 401) {
+        const errBody = await res.json().catch(() => ({}));
+        const authErrorMessage: string =
+          errBody.error ||
+          "Session expired — please sign in again to upload your saved SOS reports.";
+        authRequired = true;
+        lastError = authErrorMessage;
+        for (const item of duePending) {
+          await markLocalIncidentError(item.incidentCode, authErrorMessage, {
+            authRequired: true,
+          });
         }
-        failedCount += 1;
+        failedCount = duePending.length;
+      } else if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `Sync failed (HTTP ${res.status})`);
+      } else {
+        const data = (await res.json()) as {
+          synced: Array<{ incident: IncidentDTO; deduplicated?: boolean }>;
+          failed: Array<{
+            incidentCode: string | null;
+            error: string;
+            code?: string;
+          }>;
+        };
+
+        for (const entry of data.synced || []) {
+          if (entry?.incident?.id) {
+            await markLocalIncidentSynced(
+              entry.incident.incidentCode,
+              entry.incident
+            );
+            syncedCount += 1;
+          }
+        }
+
+        for (const fail of data.failed || []) {
+          const isAuthFail = fail.code === "SESSION_EXPIRED";
+          if (isAuthFail) authRequired = true;
+          lastError = fail.error;
+          if (fail.incidentCode) {
+            await markLocalIncidentError(fail.incidentCode, fail.error, {
+              authRequired: isAuthFail,
+            });
+          }
+          failedCount += 1;
+        }
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Sync failed";
-      for (const item of pending) {
+      lastError = msg;
+      for (const item of duePending) {
         await markLocalIncidentError(item.incidentCode, msg);
       }
-      failedCount = pending.length;
+      failedCount = duePending.length;
+      triggerBackgroundSyncRegistration();
     }
 
-    const remaining = (await getPendingLocalIncidents()).length;
+    const remainingList = await getPendingLocalIncidents();
+    const nextRetryInMs =
+      remainingList.length > 0 ? computeNextRetryInMs(remainingList) : null;
+
     dispatchBusCareEvent("buscare:queue-updated", {
       syncedCount,
-      remainingPending: remaining,
+      failedCount,
+      remainingPending: remainingList.length,
+      authRequired,
     });
 
     return {
       syncedCount,
       failedCount,
-      remainingPending: remaining,
+      remainingPending: remainingList.length,
+      nextRetryInMs,
+      authRequired: authRequired || remainingList.some((i) => i.authRequired),
+      lastError,
     };
   })().finally(() => {
     syncInFlight = null;
   });
 
   return syncInFlight;
+}
+
+function computeNextRetryInMs(pending: LocalIncidentRecord[]): number | null {
+  if (pending.length === 0) return null;
+  let minDelay = 60_000;
+  for (const item of pending) {
+    if (item.nextRetryAt) {
+      const delta = Date.parse(item.nextRetryAt) - Date.now();
+      minDelay = Math.min(minDelay, Math.max(1000, delta));
+    } else {
+      minDelay = Math.min(minDelay, getNextRetryDelayMs(item.retryCount || 0));
+    }
+  }
+  return minDelay;
 }
 
 export async function mergeServerAndLocalIncidents(
@@ -312,14 +464,31 @@ export async function mergeServerAndLocalIncidents(
   const byCode = new Map<string, IncidentDTO>();
 
   for (const inc of serverIncidents) {
-    byCode.set(inc.incidentCode, inc);
+    byCode.set(inc.incidentCode, {
+      ...inc,
+      receivedAt: inc.receivedAt || inc.createdAt,
+    });
   }
 
   for (const local of localRecords) {
-    if (local.syncStatus === "PENDING_SYNC") {
+    if (isUnsyncedStatus(local.syncStatus)) {
       byCode.set(local.incidentCode, localRecordToDTO(local));
-    } else if (!byCode.has(local.incidentCode)) {
-      byCode.set(local.incidentCode, localRecordToDTO(local));
+    } else {
+      const serverMatch = byCode.get(local.incidentCode);
+      if (serverMatch) {
+        byCode.set(local.incidentCode, {
+          ...serverMatch,
+          locationAccuracy:
+            serverMatch.locationAccuracy ?? local.locationAccuracy ?? null,
+          locationCapturedAt:
+            serverMatch.locationCapturedAt ?? local.locationCapturedAt ?? null,
+          receivedAt:
+            local.receivedAt || serverMatch.receivedAt || serverMatch.createdAt,
+          syncedAt: local.syncedAt ?? null,
+        });
+      } else {
+        byCode.set(local.incidentCode, localRecordToDTO(local));
+      }
     }
   }
 

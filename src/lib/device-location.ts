@@ -92,12 +92,12 @@ export async function detectDeviceLocation(options?: {
   let position: GeolocationPosition | null = null;
   let lastGeoError: GeolocationPositionError | null = null;
 
-  // 1. Primary request: high-accuracy fresh GPS (maximumAge: 0)
+  // 1. Primary request: high-accuracy fresh GPS (maximumAge: 0, works offline via device GNSS)
   try {
     position = await getCurrentPositionPromise({
       enableHighAccuracy: true,
       maximumAge: 0,
-      timeout: 15000,
+      timeout: 20000,
     });
   } catch (err) {
     lastGeoError = err as GeolocationPositionError;

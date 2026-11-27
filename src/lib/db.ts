@@ -1563,6 +1563,7 @@ function hydrateFallbackIncident(
     assignments,
     createdAt: inc.createdAt,
     updatedAt: inc.updatedAt,
+    receivedAt: inc.createdAt,
   };
 }
 
@@ -1872,49 +1873,108 @@ export async function createOrDeduplicateIncident(
     }
 
     const dept = await prisma.transportDepartment.findFirst();
-    const created = await prisma.incident.create({
-      data: {
-        incidentCode,
-        userId: userId || null,
-        busNumber: input.busNumber ? input.busNumber.trim().toUpperCase() : null,
-        routeNumber: input.routeNumber
-          ? input.routeNumber.trim().toUpperCase()
-          : null,
-        location: input.location.trim(),
-        latitude: input.latitude ?? null,
-        longitude: input.longitude ?? null,
-        locationAccuracy: input.locationAccuracy ?? null,
-        locationCapturedAt: input.locationCapturedAt
-          ? new Date(input.locationCapturedAt)
-          : null,
-        emergencyType: input.emergencyType.trim(),
-        description: input.description.trim(),
-        passengerCount:
-          input.passengerCount !== undefined && input.passengerCount !== null
-            ? Number(input.passengerCount)
+    const activityNotes =
+      input.clientCreatedAt && input.clientCreatedAt !== ""
+        ? `Location: ${input.location.trim()} (Captured/Saved at ${input.clientCreatedAt})`
+        : `Location: ${input.location.trim()}`;
+
+    let created;
+    try {
+      created = await prisma.incident.create({
+        data: {
+          incidentCode,
+          userId: userId || null,
+          busNumber: input.busNumber ? input.busNumber.trim().toUpperCase() : null,
+          routeNumber: input.routeNumber
+            ? input.routeNumber.trim().toUpperCase()
             : null,
-        contactNumber: input.contactNumber.trim(),
-        priority,
-        status: "RECEIVED",
-        syncStatus: "SYNCED",
-        departmentId: dept?.id ?? null,
-        activities: {
-          create: {
-            actorId: userId || null,
-            actorName: actorName || "Passenger SOS",
-            actorRole: "PASSENGER",
-            action: "SOS Received by Transport Department",
-            fromStatus: null,
-            toStatus: "RECEIVED",
-            notes: `Location: ${input.location.trim()}`,
+          location: input.location.trim(),
+          latitude: input.latitude ?? null,
+          longitude: input.longitude ?? null,
+          locationAccuracy: input.locationAccuracy ?? null,
+          locationCapturedAt: input.locationCapturedAt
+            ? new Date(input.locationCapturedAt)
+            : null,
+          emergencyType: input.emergencyType.trim(),
+          description: input.description.trim(),
+          passengerCount:
+            input.passengerCount !== undefined && input.passengerCount !== null
+              ? Number(input.passengerCount)
+              : null,
+          contactNumber: input.contactNumber.trim(),
+          priority,
+          status: "RECEIVED",
+          syncStatus: "SYNCED",
+          departmentId: dept?.id ?? null,
+          activities: {
+            create: {
+              actorId: userId || null,
+              actorName: actorName || "Passenger SOS",
+              actorRole: "PASSENGER",
+              action: "SOS Received by Transport Department",
+              fromStatus: null,
+              toStatus: "RECEIVED",
+              notes: activityNotes,
+            },
           },
         },
-      },
-      include: {
-        user: { select: { fullName: true } },
-        department: { select: { name: true } },
-      },
-    });
+        include: {
+          user: { select: { fullName: true } },
+          department: { select: { name: true } },
+        },
+      });
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      if (code === "P2002") {
+        const dup = await prisma.incident.findUnique({
+          where: { incidentCode },
+          include: {
+            user: { select: { fullName: true } },
+            department: { select: { name: true } },
+            depot: { select: { name: true } },
+            responseTeam: { select: { name: true } },
+          },
+        });
+        if (dup) {
+          return {
+            deduplicated: true,
+            incident: {
+              id: dup.id,
+              incidentCode: dup.incidentCode,
+              userId: dup.userId,
+              userName: dup.user?.fullName || null,
+              busNumber: dup.busNumber,
+              routeNumber: dup.routeNumber,
+              location: dup.location,
+              latitude: dup.latitude,
+              longitude: dup.longitude,
+              locationAccuracy: dup.locationAccuracy ?? null,
+              locationCapturedAt: dup.locationCapturedAt
+                ? dup.locationCapturedAt.toISOString()
+                : null,
+              emergencyType: dup.emergencyType,
+              description: dup.description,
+              passengerCount: dup.passengerCount,
+              contactNumber: dup.contactNumber,
+              priority: dup.priority,
+              status: dup.status,
+              syncStatus: dup.syncStatus,
+              escalated: dup.escalated,
+              departmentId: dup.departmentId,
+              departmentName: dup.department?.name || null,
+              depotId: dup.depotId,
+              depotName: dup.depot?.name || null,
+              responseTeamId: dup.responseTeamId,
+              responseTeamName: dup.responseTeam?.name || null,
+              createdAt: dup.createdAt.toISOString(),
+              updatedAt: dup.updatedAt.toISOString(),
+              receivedAt: dup.createdAt.toISOString(),
+            },
+          };
+        }
+      }
+      throw err;
+    }
 
     await createNotificationRecord({
       title: `New Incoming SOS: ${created.incidentCode}`,
@@ -1963,6 +2023,7 @@ export async function createOrDeduplicateIncident(
         responseTeamId: null,
         createdAt: created.createdAt.toISOString(),
         updatedAt: created.updatedAt.toISOString(),
+        receivedAt: created.createdAt.toISOString(),
       },
     };
   }
@@ -2074,7 +2135,9 @@ export async function transitionIncidentWorkflow(options: {
     });
     if (!existing) return null;
 
-    const nextStatus = options.newStatus || existing.status;
+    const nextStatus = normalizeIncidentStatus(
+      options.newStatus || existing.status
+    );
     const nextDepotId =
       options.depotId !== undefined ? options.depotId : existing.depotId;
     const nextTeamId =

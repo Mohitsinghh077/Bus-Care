@@ -1,6 +1,7 @@
 import Dexie, { type Table } from "dexie";
 import {
   derivePriorityFromEmergencyType,
+  isUnsyncedStatus,
   type IncidentDTO,
   type IncidentPriority,
   type IncidentStatus,
@@ -26,9 +27,18 @@ export interface LocalIncidentRecord {
   status: IncidentStatus;
   syncStatus: SyncStatus;
   retryCount: number;
+  nextRetryAt?: string | null;
+  authRequired?: boolean;
   lastError?: string | null;
+  receivedAt?: string | null;
+  syncedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export function getNextRetryDelayMs(retryCount: number): number {
+  const safeCount = Math.max(0, Math.min(retryCount, 5));
+  return Math.min(60_000, 2000 * 2 ** safeCount);
 }
 
 class BusCareOfflineDatabase extends Dexie {
@@ -37,6 +47,9 @@ class BusCareOfflineDatabase extends Dexie {
   constructor() {
     super("BusCareOfflineDB");
     this.version(1).stores({
+      offlineIncidents: "incidentCode, syncStatus, createdAt, userId, busNumber",
+    });
+    this.version(2).stores({
       offlineIncidents: "incidentCode, syncStatus, createdAt, userId, busNumber",
     });
   }
@@ -64,10 +77,23 @@ export async function saveLocalIncident(
 export async function getPendingLocalIncidents(): Promise<LocalIncidentRecord[]> {
   const db = getOfflineDb();
   if (!db) return [];
-  return db.offlineIncidents
-    .where("syncStatus")
-    .equals("PENDING_SYNC")
-    .sortBy("createdAt");
+  const all = await db.offlineIncidents.toArray();
+  return all
+    .filter((item) => isUnsyncedStatus(item.syncStatus))
+    .sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+}
+
+export async function getDuePendingLocalIncidents(
+  nowMs = Date.now()
+): Promise<LocalIncidentRecord[]> {
+  const pending = await getPendingLocalIncidents();
+  return pending.filter((item) => {
+    if (!item.nextRetryAt) return true;
+    const dueMs = Date.parse(item.nextRetryAt);
+    return Number.isNaN(dueMs) || dueMs <= nowMs;
+  });
 }
 
 export async function getAllLocalIncidents(): Promise<LocalIncidentRecord[]> {
@@ -79,32 +105,89 @@ export async function getAllLocalIncidents(): Promise<LocalIncidentRecord[]> {
   );
 }
 
+export async function markLocalIncidentsUploading(
+  incidentCodes: string[]
+): Promise<void> {
+  const db = getOfflineDb();
+  if (!db || incidentCodes.length === 0) return;
+  const now = new Date().toISOString();
+  await Promise.all(
+    incidentCodes.map(async (code) => {
+      const existing = await db.offlineIncidents.get(code);
+      if (!existing || existing.syncStatus === "SYNCED") return;
+      await db.offlineIncidents.update(code, {
+        syncStatus: "UPLOADING",
+        authRequired: false,
+        updatedAt: now,
+      });
+    })
+  );
+}
+
+export async function resetPendingRetrySchedules(): Promise<void> {
+  const db = getOfflineDb();
+  if (!db) return;
+  const pending = await getPendingLocalIncidents();
+  await Promise.all(
+    pending.map((item) =>
+      db.offlineIncidents.update(item.incidentCode, {
+        nextRetryAt: null,
+        authRequired: false,
+      })
+    )
+  );
+}
+
 export async function markLocalIncidentSynced(
   incidentCode: string,
   serverIncident: IncidentDTO
 ): Promise<void> {
   const db = getOfflineDb();
   if (!db) return;
+  const existing = await db.offlineIncidents.get(incidentCode);
+  const now = new Date().toISOString();
   await db.offlineIncidents.update(incidentCode, {
     serverId: serverIncident.id,
     status: serverIncident.status,
     priority: serverIncident.priority,
+    location:
+      existing && existing.location && existing.location.startsWith("Place name unavailable")
+        ? serverIncident.location || existing.location
+        : existing?.location || serverIncident.location,
     syncStatus: "SYNCED",
+    nextRetryAt: null,
+    authRequired: false,
     lastError: null,
-    updatedAt: serverIncident.updatedAt,
+    receivedAt: serverIncident.receivedAt || serverIncident.createdAt,
+    syncedAt: now,
+    updatedAt: serverIncident.updatedAt || now,
   });
 }
 
 export async function markLocalIncidentError(
   incidentCode: string,
-  errorMessage: string
+  errorMessage: string,
+  options?: { authRequired?: boolean; immediate?: boolean }
 ): Promise<void> {
   const db = getOfflineDb();
   if (!db) return;
   const existing = await db.offlineIncidents.get(incidentCode);
-  if (!existing) return;
+  if (!existing || existing.syncStatus === "SYNCED") return;
+
+  const nextRetryCount = (existing.retryCount || 0) + 1;
+  const delayMs = options?.immediate
+    ? 0
+    : getNextRetryDelayMs(nextRetryCount - 1);
+  const nextRetryAt =
+    options?.authRequired || options?.immediate
+      ? null
+      : new Date(Date.now() + delayMs).toISOString();
+
   await db.offlineIncidents.update(incidentCode, {
-    retryCount: (existing.retryCount || 0) + 1,
+    syncStatus: "FAILED",
+    retryCount: nextRetryCount,
+    nextRetryAt,
+    authRequired: Boolean(options?.authRequired),
     lastError: errorMessage,
     updatedAt: new Date().toISOString(),
   });
@@ -136,6 +219,10 @@ export function localRecordToDTO(record: LocalIncidentRecord): IncidentDTO {
     responseTeamId: null,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
-    localOnly: record.syncStatus === "PENDING_SYNC",
+    receivedAt: record.receivedAt ?? null,
+    syncedAt: record.syncedAt ?? null,
+    retryCount: record.retryCount || 0,
+    lastError: record.lastError ?? null,
+    localOnly: isUnsyncedStatus(record.syncStatus),
   };
 }

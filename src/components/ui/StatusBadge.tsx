@@ -6,6 +6,7 @@ import {
   Clock,
   Eye,
   Flame,
+  HardDrive,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -26,11 +27,18 @@ export function IncidentStatusBadge({
   status: IncidentStatus | string;
 }) {
   switch (status) {
+    case "SAVED_OFFLINE":
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800 border border-amber-200">
+          <HardDrive className="h-3.5 w-3.5" />
+          Saved on Device
+        </span>
+      );
     case "RECEIVED":
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 border border-rose-200">
           <ShieldAlert className="h-3.5 w-3.5" />
-          Received SOS
+          Received by Dept
         </span>
       );
     case "UNDER_REVIEW":
@@ -139,23 +147,31 @@ export function SyncStatusBadge({
   if (syncStatus === "SYNCED") {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-600">
-        <CheckCircle2 className="h-3.5 w-3.5" />
-        Synced to Portal
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+        Received by Transport Department
       </span>
     );
   }
-  if (syncing) {
+  if (syncStatus === "UPLOADING" || syncing) {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-600">
-        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-        Syncing...
+        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+        Uploading SOS
+      </span>
+    );
+  }
+  if (syncStatus === "FAILED") {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-600">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        Sync Failed – Retrying
       </span>
     );
   }
   return (
     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-600">
-      <Clock className="h-3.5 w-3.5" />
-      Pending Sync
+      <Clock className="h-3.5 w-3.5 shrink-0" />
+      Pending Synchronization
     </span>
   );
 }

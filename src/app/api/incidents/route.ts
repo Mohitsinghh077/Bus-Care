@@ -60,10 +60,26 @@ export async function POST(request: NextRequest) {
     }
 
     const session = await getSessionUser();
+    const actor = session ? await findUserById(session.userId, session) : null;
+
+    if (
+      validation.data.userId &&
+      (!actor || actor.id !== validation.data.userId)
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "Your login session has expired. Please sign in to upload your saved SOS.",
+          code: "SESSION_EXPIRED",
+        },
+        { status: 401 }
+      );
+    }
+
     const result = await createOrDeduplicateIncident(
       validation.data,
-      session?.userId ?? null,
-      session?.name ?? null
+      actor?.id ?? null,
+      actor?.name ?? null
     );
 
     return NextResponse.json(

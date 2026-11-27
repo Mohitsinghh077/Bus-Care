@@ -6,9 +6,11 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  Bus,
   CheckCircle2,
   Clock,
   Crosshair,
+  HardDrive,
   Loader2,
   MapPin,
   Phone,
@@ -51,12 +53,15 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
     isOnline,
     isSyncing,
     pendingCount,
+    failedCount,
+    authRequired,
     triggerSync,
     showToast,
     refreshQueueCount,
   } = useBusCare();
 
   const [emergencyType, setEmergencyType] = useState<string>(EMERGENCY_TYPES[0]);
+  const [busNumber, setBusNumber] = useState("");
   const [location, setLocation] = useState("");
   const [latitude, setLatitude] = useState<number | null>(null);
   const [longitude, setLongitude] = useState<number | null>(null);
@@ -78,6 +83,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
     incident: IncidentDTO;
     mode: "online" | "offline";
     autoSynced?: boolean;
+    authRequired?: boolean;
   } | null>(null);
 
   const locating =
@@ -177,22 +183,29 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
           });
         }
       } else {
-        setLocation("Place name unavailable");
-        setDetectionStatus("geocode-failed");
+        const offlinePlaceText = result.offline
+          ? "Place name unavailable offline"
+          : "Place name unavailable";
+        setLocation(offlinePlaceText);
+        setDetectionStatus(result.lowAccuracy ? "low-accuracy" : "geocode-failed");
         setGeocodeNotice(
           result.offline
-            ? "Internet unavailable: fresh GPS coordinates captured. Place name unavailable right now — it will resolve automatically when synced online, or type it manually."
+            ? "Offline GPS fix captured: fresh coordinates are ready below. Place name unavailable offline — it will resolve automatically when internet returns, or enter a landmark manually."
             : "Place name unavailable (reverse geocoding failed), but fresh GPS coordinates are captured. You can type a landmark manually or tap Refresh My Location."
         );
         if (!opts?.silent) {
           showToast({
-            type: "warning",
-            title: "Fresh GPS Captured — Place Name Unavailable",
+            type: result.offline ? "info" : "warning",
+            title: result.offline
+              ? "GPS Detected Offline"
+              : "GPS Detected — Place Name Unavailable",
             message: `Lat ${result.latitude.toFixed(
               6
-            )}, Lng ${result.longitude.toFixed(
-              6
-            )}. Reverse geocoding was unavailable.`,
+            )}, Lng ${result.longitude.toFixed(6)}. ${
+              result.offline
+                ? "Place name unavailable offline."
+                : "Reverse geocoding was unavailable."
+            }`,
           });
         }
       }
@@ -258,18 +271,30 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
       const records = await getAllLocalIncidents();
       if (!active) return;
       const match = records.find((r) => r.incidentCode === code);
-      if (match && match.syncStatus === "SYNCED") {
+      if (!match) return;
+      const dto = localRecordToDTO(match);
+      if (match.syncStatus === "SYNCED") {
         setSubmittedResult({
-          incident: localRecordToDTO(match),
+          incident: dto,
           mode: "online",
           autoSynced: true,
         });
+      } else {
+        setSubmittedResult((prev) =>
+          prev && prev.incident.incidentCode === code
+            ? {
+                incident: dto,
+                mode: "offline",
+                authRequired: match.authRequired,
+              }
+            : prev
+        );
       }
     };
 
     void checkSynced();
 
-    if (isOnline) {
+    if (isOnline && !authRequired) {
       void triggerSync(true).then(() => checkSynced());
     }
 
@@ -304,6 +329,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
     submittedResult?.mode,
     pendingCount,
     isOnline,
+    authRequired,
     triggerSync,
   ]);
 
@@ -345,6 +371,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
     try {
       const result = await submitSOSReport(
         {
+          busNumber: busNumber.trim() ? busNumber.trim().toUpperCase() : null,
           location: location.trim(),
           latitude,
           longitude,
@@ -360,20 +387,25 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
       setSubmittedResult({
         incident: result.incident,
         mode: result.mode,
+        authRequired: result.authRequired,
       });
       await refreshQueueCount();
 
       if (result.mode === "offline") {
         showToast({
           type: "warning",
-          title: "Emergency saved offline",
-          message: `Incident ${result.incident.incidentCode} saved in IndexedDB. Auto-sync armed.`,
+          title: result.authRequired
+            ? "Sign In Required — Saved on Device"
+            : "Saved on Device (Pending Sync)",
+          message: result.authRequired
+            ? `Incident ${result.incident.incidentCode} saved in IndexedDB. Sign in to send to the Transport Department.`
+            : `Incident ${result.incident.incidentCode} saved locally. It has NOT reached the Transport Department yet.`,
         });
       } else {
         showToast({
           type: "success",
-          title: "SOS Report Submitted!",
-          message: `Incident ${result.incident.incidentCode} dispatched to Transport Portal.`,
+          title: "Received by Transport Department",
+          message: `Incident ${result.incident.incidentCode} received by Transport Department Portal.`,
         });
       }
     } catch (error) {
@@ -414,21 +446,21 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
         return (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            Fresh GPS Active
+            GPS Detected
           </span>
         );
       case "low-accuracy":
         return (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 border border-amber-300 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
             <AlertTriangle className="h-3 w-3 text-amber-600" />
-            Low GPS Accuracy
+            GPS Detected (Low Accuracy)
           </span>
         );
       case "geocode-failed":
         return (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
-            <AlertTriangle className="h-3 w-3 text-amber-600" />
-            Coordinates Ready (Place Unavailable)
+            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+            GPS Detected (Place Unavailable)
           </span>
         );
       case "manual":
@@ -440,7 +472,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
       case "error":
         return (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-red-50 border border-red-200 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
-            Unable to detect current location
+            GPS Unavailable
           </span>
         );
       default:
@@ -603,6 +635,26 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/60 pl-9 pr-3 py-2.5 text-base sm:text-sm text-[#101C35] focus:bg-white focus:border-[#FF6B4A] focus:outline-none focus:ring-2 focus:ring-[#FF6B4A]/20"
                   />
                 </div>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="busNumber"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Bus Registration Number
+              </label>
+              <div className="relative">
+                <Bus className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  id="busNumber"
+                  type="text"
+                  value={busNumber}
+                  onChange={(e) => setBusNumber(e.target.value.toUpperCase())}
+                  placeholder="e.g. PB-08-EX-4412 (optional)"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50/60 pl-9 pr-3 py-2.5 text-base sm:text-sm font-medium uppercase placeholder:normal-case text-[#101C35] focus:bg-white focus:border-[#FF6B4A] focus:outline-none focus:ring-2 focus:ring-[#FF6B4A]/20"
+                />
               </div>
             </div>
 
@@ -818,20 +870,35 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
               <div>
                 <h2 className="text-xl font-extrabold text-[#101C35]">
                   {submittedResult.mode === "offline"
-                    ? "Emergency saved offline!"
+                    ? "Saved on Device"
                     : submittedResult.autoSynced
-                    ? "SOS Sent Automatically!"
-                    : "Report Sent!"}
+                    ? "Received by Transport Department"
+                    : "Received by Transport Department"}
                 </h2>
                 <p className="mt-2 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  Incident ID
+                  {submittedResult.mode === "online"
+                    ? "Transport Dept & Incident UUID"
+                    : "Local UUID Incident ID"}
                 </p>
-                <p className="mt-0.5 text-sm font-extrabold font-mono text-[#101C35]">
+                <p className="mt-0.5 text-xs font-extrabold font-mono text-[#101C35] break-all">
                   {submittedResult.incident.incidentCode}
                 </p>
+                {submittedResult.mode === "online" &&
+                  submittedResult.incident.id !==
+                    submittedResult.incident.incidentCode && (
+                    <p className="mt-0.5 text-[11px] font-mono text-slate-500">
+                      Server Ref: {submittedResult.incident.id}
+                    </p>
+                  )}
               </div>
 
               <div className="rounded-2xl bg-white/90 border border-slate-200/80 p-3 text-left space-y-2">
+                {submittedResult.incident.busNumber && (
+                  <p className="text-[11px] font-bold text-[#101C35] flex items-center gap-1.5">
+                    <Bus className="h-3.5 w-3.5 text-[#FF6B4A]" />
+                    Bus: {submittedResult.incident.busNumber}
+                  </p>
+                )}
                 <div className="flex items-start gap-2">
                   <MapPin className="h-4 w-4 text-[#FF6B4A] shrink-0 mt-0.5" />
                   <span className="text-xs font-semibold text-[#101C35] leading-snug">
@@ -857,6 +924,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
                       )}
                     {submittedResult.incident.locationCapturedAt && (
                       <span>
+                        GPS:{" "}
                         {new Date(
                           submittedResult.incident.locationCapturedAt
                         ).toLocaleTimeString()}
@@ -864,44 +932,96 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
                     )}
                   </div>
                 )}
+                {submittedResult.mode === "online" &&
+                  (submittedResult.incident.receivedAt ||
+                    submittedResult.incident.createdAt) && (
+                    <p className="pt-1 border-t border-slate-100 text-[10px] font-mono text-emerald-700">
+                      Dept Received:{" "}
+                      {new Date(
+                        submittedResult.incident.receivedAt ||
+                          submittedResult.incident.createdAt
+                      ).toLocaleTimeString()}
+                    </p>
+                  )}
               </div>
 
               <p className="text-xs text-slate-600 leading-relaxed">
                 {submittedResult.mode === "offline"
-                  ? "Your request is stored locally in IndexedDB (Pending Sync). It has not reached the Transport Department yet and will send automatically when internet returns."
+                  ? submittedResult.authRequired || authRequired
+                    ? "Your SOS has been saved on this device, but your session expired. Please sign in again so BusCare can upload it to the Transport Department."
+                    : "Your SOS has been saved on this device. It has NOT reached the Transport Department yet. It will automatically be sent when internet connectivity returns."
                   : submittedResult.autoSynced
                   ? "Internet restored! Your queued offline SOS was automatically synced and received by the Transport Department Portal."
-                  : "Your emergency SOS has been sent and received by the Transport Department Portal."}
+                  : "Your emergency SOS has been received by the Transport Department Portal."}
               </p>
 
-              <div
-                className={`mx-auto inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${
-                  submittedResult.mode === "offline"
-                    ? "bg-amber-100 text-amber-800"
-                    : "bg-emerald-100 text-emerald-800"
-                }`}
-              >
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
                 {submittedResult.mode === "offline" ? (
-                  isSyncing ? (
-                    <>
-                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                      Syncing Automatically...
-                    </>
-                  ) : (
-                    <>
-                      <Clock className="h-3.5 w-3.5" />
-                      Pending Sync
-                    </>
-                  )
-                ) : (
                   <>
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    Synced &amp; Sent
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-bold text-amber-900">
+                      <HardDrive className="h-3 w-3" />
+                      Saved on Device
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                        isSyncing ||
+                        submittedResult.incident.syncStatus === "UPLOADING"
+                          ? "bg-sky-100 text-sky-800"
+                          : submittedResult.incident.syncStatus === "FAILED" ||
+                            failedCount > 0
+                          ? "bg-red-100 text-red-800"
+                          : "bg-amber-50 text-amber-800 border border-amber-200"
+                      }`}
+                    >
+                      {isSyncing ||
+                      submittedResult.incident.syncStatus === "UPLOADING" ? (
+                        <>
+                          <RefreshCw className="h-3 w-3 animate-spin" />
+                          Uploading SOS
+                        </>
+                      ) : submittedResult.incident.syncStatus === "FAILED" ||
+                        failedCount > 0 ? (
+                        <>
+                          <AlertTriangle className="h-3 w-3" />
+                          Sync Failed – Retrying
+                        </>
+                      ) : (
+                        <>
+                          <Clock className="h-3 w-3" />
+                          Pending Synchronization
+                        </>
+                      )}
+                    </span>
                   </>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Received by Transport Department
+                  </span>
                 )}
               </div>
 
               <div className="pt-2 space-y-2">
+                {(submittedResult.authRequired || authRequired) && (
+                  <Link
+                    href="/login?redirect=/dashboard"
+                    className="block w-full rounded-xl bg-[#EF4444] hover:bg-red-600 py-2.5 text-xs font-bold text-white transition-colors"
+                  >
+                    Sign In to Upload Saved SOS
+                  </Link>
+                )}
+                {submittedResult.mode === "offline" &&
+                  isOnline &&
+                  !(submittedResult.authRequired || authRequired) && (
+                    <button
+                      type="button"
+                      onClick={() => void triggerSync(false)}
+                      disabled={isSyncing}
+                      className="block w-full rounded-xl bg-[#FF6B4A] hover:bg-[#f05635] disabled:opacity-60 py-2.5 text-xs font-bold text-white transition-colors"
+                    >
+                      {isSyncing ? "Uploading SOS..." : "Retry Sync Now"}
+                    </button>
+                  )}
                 <Link
                   href={user ? "/dashboard" : "/login"}
                   className="block w-full rounded-xl bg-[#101C35] hover:bg-[#1a2c50] py-3 text-xs font-semibold text-white transition-colors"

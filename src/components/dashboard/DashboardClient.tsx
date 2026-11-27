@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/StatusBadge";
 import {
   formatRelativeTime,
+  isUnsyncedStatus,
   type IncidentDTO,
   type PublicUser,
 } from "@/lib/types";
@@ -36,7 +37,7 @@ export function DashboardClient({
   user,
   initialIncidents,
 }: DashboardClientProps) {
-  const { isOnline, isSyncing, pendingCount, triggerSync } = useBusCare();
+  const { isOnline, isSyncing, pendingCount, failedCount, authRequired, triggerSync } = useBusCare();
   const [incidents, setIncidents] = useState<IncidentDTO[]>(initialIncidents);
   const [loadingFeed, setLoadingFeed] = useState<boolean>(false);
 
@@ -92,7 +93,7 @@ export function DashboardClient({
     const total = incidents.length;
     const pendingSyncTotal = Math.max(
       pendingCount,
-      incidents.filter((i) => i.syncStatus === "PENDING_SYNC").length
+      incidents.filter((i) => isUnsyncedStatus(i.syncStatus)).length
     );
     const resolved = incidents.filter((i) => i.status === "RESOLVED").length;
     const inProgress = incidents.filter(
@@ -284,9 +285,9 @@ export function DashboardClient({
                         <span className="text-sm font-bold text-[#101C35]">
                           {inc.incidentCode}
                         </span>
-                        {inc.syncStatus === "PENDING_SYNC" && (
+                        {isUnsyncedStatus(inc.syncStatus) && (
                           <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
-                            LOCAL OFFLINE
+                            SAVED ON DEVICE
                           </span>
                         )}
                       </div>
@@ -301,7 +302,7 @@ export function DashboardClient({
                     <IncidentStatusBadge status={inc.status} />
                     <SyncStatusBadge
                       syncStatus={inc.syncStatus}
-                      syncing={isSyncing && inc.syncStatus === "PENDING_SYNC"}
+                      syncing={isSyncing && isUnsyncedStatus(inc.syncStatus)}
                     />
                     <span className="text-xs text-slate-400 whitespace-nowrap">
                       {formatRelativeTime(inc.createdAt)}
@@ -345,12 +346,16 @@ export function DashboardClient({
                 </p>
                 <p className="text-xs text-slate-500 font-medium">
                   {isSyncing
-                    ? "Syncing..."
+                    ? "Uploading SOS..."
+                    : authRequired
+                    ? "Session expired — sign in to sync"
+                    : failedCount > 0
+                    ? `${failedCount} Sync Failed – Retrying`
                     : stats.pendingSyncTotal > 0
-                    ? `${stats.pendingSyncTotal} pending sync`
+                    ? `${stats.pendingSyncTotal} Pending Synchronization`
                     : isOnline
                     ? "Auto-sync active"
-                    : "Saved locally"}
+                    : "Offline (SOS saved locally)"}
                 </p>
               </div>
             </div>
