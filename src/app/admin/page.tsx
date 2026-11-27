@@ -20,7 +20,7 @@ export default async function AdminPage() {
     redirect("/login?redirect=/admin");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login");
   }

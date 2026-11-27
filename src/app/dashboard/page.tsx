@@ -13,7 +13,7 @@ export default async function DashboardPage() {
     redirect("/login?redirect=/dashboard");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login");
   }

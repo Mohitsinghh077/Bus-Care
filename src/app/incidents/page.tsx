@@ -13,7 +13,7 @@ export default async function IncidentsPage() {
     redirect("/login?redirect=/incidents");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login");
   }

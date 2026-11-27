@@ -49,7 +49,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const actor = await findUserById(session.userId);
+    const actor = await findUserById(session.userId, session);
     if (!actor || actor.role !== "SUPER_ADMIN") {
       return NextResponse.json(
         { error: "Forbidden: only Super Admin can create depots or teams." },

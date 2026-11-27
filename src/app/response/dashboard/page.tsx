@@ -18,7 +18,7 @@ export default async function ResponseDashboardPage() {
     redirect("/login?redirect=/response/dashboard");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login?redirect=/response/dashboard");
   }

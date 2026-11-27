@@ -18,7 +18,7 @@ export default async function TransportDashboardPage() {
     redirect("/login?redirect=/transport/dashboard");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login?redirect=/transport/dashboard");
   }

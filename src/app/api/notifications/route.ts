@@ -16,7 +16,7 @@ export async function GET() {
       );
     }
 
-    const actor = await findUserById(session.userId);
+    const actor = await findUserById(session.userId, session);
     if (!actor) {
       return NextResponse.json({ notifications: [], unreadCount: 0 });
     }
@@ -60,7 +60,7 @@ export async function PATCH(request: NextRequest) {
 
     await markNotificationsRead(session.userId, notificationId);
 
-    const actor = await findUserById(session.userId);
+    const actor = await findUserById(session.userId, session);
     const notifications = actor ? await listNotificationsForActor(actor) : [];
     const unreadCount = notifications.filter((n) => !n.read).length;
 

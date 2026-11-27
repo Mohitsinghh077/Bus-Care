@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
+import type { SessionPayload } from "./jwt";
 import { prisma } from "./prisma";
 import { publishRealtimeEvent } from "./realtime-bus";
 import {
@@ -88,11 +90,34 @@ interface FallbackStore {
   notifications: StoredNotification[];
 }
 
-const DATA_DIR = path.join(process.cwd(), ".data");
-const STORE_PATH = path.join(DATA_DIR, "buscare-store.json");
+const LOCAL_DATA_DIR = path.join(process.cwd(), ".data");
+const TMP_DATA_DIR = path.join(os.tmpdir(), "buscare-data");
+
+const globalForStore = globalThis as unknown as {
+  buscareFallbackStore?: FallbackStore;
+};
 
 let activeMode: "postgres" | "fallback" | null = null;
 let lastPgCheckAt = 0;
+
+function getWritableStorePath(): { dir: string; file: string } | null {
+  const candidates =
+    process.env.VERCEL === "1"
+      ? [TMP_DATA_DIR]
+      : [LOCAL_DATA_DIR, TMP_DATA_DIR];
+
+  for (const dir of candidates) {
+    try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      return { dir, file: path.join(dir, "buscare-store.json") };
+    } catch {
+      // Try next writable directory (e.g., /tmp when /var/task is read-only on Vercel)
+    }
+  }
+  return null;
+}
 
 function hoursAgo(hours: number): string {
   return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
@@ -547,34 +572,51 @@ function migrateAndRepairStore(raw: Partial<FallbackStore>): {
 }
 
 function readFallbackStore(): FallbackStore {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (globalForStore.buscareFallbackStore) {
+    return globalForStore.buscareFallbackStore;
   }
-  if (!fs.existsSync(STORE_PATH)) {
-    const seed = createInitialSeedData();
-    fs.writeFileSync(STORE_PATH, JSON.stringify(seed, null, 2), "utf8");
-    return seed;
-  }
-  try {
-    const raw = fs.readFileSync(STORE_PATH, "utf8");
-    const parsed = JSON.parse(raw) as Partial<FallbackStore>;
-    const { store, changed } = migrateAndRepairStore(parsed);
-    if (changed) {
-      fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), "utf8");
+
+  const target = getWritableStorePath();
+  if (target && fs.existsSync(target.file)) {
+    try {
+      const raw = fs.readFileSync(target.file, "utf8");
+      const parsed = JSON.parse(raw) as Partial<FallbackStore>;
+      const { store, changed } = migrateAndRepairStore(parsed);
+      globalForStore.buscareFallbackStore = store;
+      if (changed) {
+        try {
+          fs.writeFileSync(target.file, JSON.stringify(store, null, 2), "utf8");
+        } catch {
+          // Ignore write failures on ephemeral/read-only filesystems
+        }
+      }
+      return store;
+    } catch {
+      // Fall through to clean seed
     }
-    return store;
-  } catch {
-    const seed = createInitialSeedData();
-    fs.writeFileSync(STORE_PATH, JSON.stringify(seed, null, 2), "utf8");
-    return seed;
   }
+
+  const seed = createInitialSeedData();
+  globalForStore.buscareFallbackStore = seed;
+  if (target) {
+    try {
+      fs.writeFileSync(target.file, JSON.stringify(seed, null, 2), "utf8");
+    } catch {
+      // Ignore write failures on ephemeral/read-only filesystems
+    }
+  }
+  return seed;
 }
 
 function writeFallbackStore(store: FallbackStore): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  globalForStore.buscareFallbackStore = store;
+  const target = getWritableStorePath();
+  if (!target) return;
+  try {
+    fs.writeFileSync(target.file, JSON.stringify(store, null, 2), "utf8");
+  } catch {
+    // Keep in-memory store intact even if filesystem write fails
   }
-  fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), "utf8");
 }
 
 async function resolveStorageMode(): Promise<"postgres" | "fallback"> {
@@ -588,6 +630,15 @@ async function resolveStorageMode(): Promise<"postgres" | "fallback"> {
     return "postgres";
   }
 
+  const dbUrl = process.env.DATABASE_URL || "";
+  if (
+    process.env.VERCEL === "1" &&
+    (!dbUrl || dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1"))
+  ) {
+    activeMode = "fallback";
+    return "fallback";
+  }
+
   if (activeMode && Date.now() - lastPgCheckAt < 30_000) {
     return activeMode;
   }
@@ -595,8 +646,8 @@ async function resolveStorageMode(): Promise<"postgres" | "fallback"> {
   lastPgCheckAt = Date.now();
   try {
     await prisma.$queryRaw`SELECT 1`;
-    activeMode = "postgres";
     await ensurePostgresSeeded();
+    activeMode = "postgres";
     return "postgres";
   } catch {
     activeMode = "fallback";
@@ -738,7 +789,10 @@ export async function findUserByEmail(email: string): Promise<StoredUser | null>
   return store.users.find((u) => u.email.toLowerCase() === normalized) || null;
 }
 
-export async function findUserById(id: string): Promise<PublicUser | null> {
+export async function findUserById(
+  id: string,
+  sessionFallback?: SessionPayload | null
+): Promise<PublicUser | null> {
   const mode = await resolveStorageMode();
   if (mode === "postgres") {
     const u = await prisma.user.findUnique({ where: { id } });
@@ -756,17 +810,31 @@ export async function findUserById(id: string): Promise<PublicUser | null> {
   }
   const store = readFallbackStore();
   const u = store.users.find((user) => user.id === id);
-  if (!u) return null;
-  return {
-    id: u.id,
-    name: u.name,
-    email: u.email,
-    role: normalizeUserRole(u.role),
-    departmentId: u.departmentId ?? null,
-    depotId: u.depotId ?? null,
-    responseTeamId: u.responseTeamId ?? null,
-    createdAt: u.createdAt,
-  };
+  if (u) {
+    return {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      role: normalizeUserRole(u.role),
+      departmentId: u.departmentId ?? null,
+      depotId: u.depotId ?? null,
+      responseTeamId: u.responseTeamId ?? null,
+      createdAt: u.createdAt,
+    };
+  }
+  if (sessionFallback && sessionFallback.userId === id) {
+    return {
+      id: sessionFallback.userId,
+      name: sessionFallback.name,
+      email: sessionFallback.email,
+      role: normalizeUserRole(sessionFallback.role),
+      departmentId: sessionFallback.departmentId ?? null,
+      depotId: sessionFallback.depotId ?? null,
+      responseTeamId: sessionFallback.responseTeamId ?? null,
+      createdAt: new Date().toISOString(),
+    };
+  }
+  return null;
 }
 
 export async function listUsers(): Promise<PublicUser[]> {

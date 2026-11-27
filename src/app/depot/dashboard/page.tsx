@@ -18,7 +18,7 @@ export default async function DepotDashboardPage() {
     redirect("/login?redirect=/depot/dashboard");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login?redirect=/depot/dashboard");
   }

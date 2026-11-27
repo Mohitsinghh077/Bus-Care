@@ -13,7 +13,7 @@ export default async function SettingsPage() {
     redirect("/login?redirect=/settings");
   }
 
-  const user = await findUserById(session.userId);
+  const user = await findUserById(session.userId, session);
   if (!user) {
     redirect("/login");
   }

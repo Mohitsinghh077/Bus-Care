@@ -24,7 +24,7 @@ export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
   const session = await getSessionUser();
-  const user = session ? await findUserById(session.userId) : null;
+  const user = session ? await findUserById(session.userId, session) : null;
 
   const features = [
     {

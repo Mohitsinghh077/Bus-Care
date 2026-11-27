@@ -59,7 +59,7 @@ export async function GET() {
     });
   }
 
-  const actor = await findUserById(session.userId);
+  const actor = await findUserById(session.userId, session);
   if (!actor) {
     return new Response(JSON.stringify({ error: "User not found." }), {
       status: 404,

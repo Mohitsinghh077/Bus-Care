@@ -25,7 +25,7 @@ export async function GET() {
       );
     }
 
-    const actor = await findUserById(session.userId);
+    const actor = await findUserById(session.userId, session);
     if (!actor || actor.role !== "SUPER_ADMIN") {
       return NextResponse.json(
         { error: "Forbidden: Super Admin access required." },
@@ -54,7 +54,7 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const actor = await findUserById(session.userId);
+    const actor = await findUserById(session.userId, session);
     if (!actor || actor.role !== "SUPER_ADMIN") {
       return NextResponse.json(
         { error: "Forbidden: Super Admin access required." },
