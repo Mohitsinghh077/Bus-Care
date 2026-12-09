@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { registerSchema } from "@/lib/auth-validation";
-import { createSessionRecord, createUser, findUserByEmail } from "@/lib/db";
+import {
+  createSessionRecord,
+  createUser,
+  DatabasePersistenceError,
+  DuplicateEmailError,
+  findUserByEmail,
+} from "@/lib/db";
 import {
   hashPassword,
   isSameOriginRequest,
@@ -99,6 +105,15 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ user }, { status: 201 });
   } catch (error) {
+    if (error instanceof DuplicateEmailError) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
+    if (error instanceof DatabasePersistenceError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: 503 }
+      );
+    }
     console.error("[POST /api/auth/register] Error:", error);
     return NextResponse.json(
       { error: "Unexpected server error while creating your account." },

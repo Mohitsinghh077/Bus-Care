@@ -127,6 +127,52 @@ const globalForStore = globalThis as unknown as {
 
 let activeMode: "postgres" | "fallback" | null = null;
 let lastPgCheckAt = 0;
+let localImportDone = false;
+
+export type StorageFailureCode =
+  | "NO_CLOUD_DB"
+  | "DB_UNREACHABLE"
+  | "DB_SCHEMA_MISSING";
+
+export class DatabasePersistenceError extends Error {
+  code: StorageFailureCode;
+  statusCode = 503;
+
+  constructor(code: StorageFailureCode, message: string) {
+    super(message);
+    this.name = "DatabasePersistenceError";
+    this.code = code;
+  }
+}
+
+export class DuplicateEmailError extends Error {
+  statusCode = 409;
+  constructor(message = "An account with this email address already exists.") {
+    super(message);
+    this.name = "DuplicateEmailError";
+  }
+}
+
+export interface StorageDiagnostics {
+  mode: "postgres" | "fallback";
+  persistent: boolean;
+  databaseConfigured: boolean;
+  ephemeralServerless: boolean;
+  reason:
+    | "POSTGRES_CONNECTED"
+    | "LOCAL_FILE_FALLBACK"
+    | "VERCEL_EPHEMERAL_NO_DB"
+    | "DB_UNREACHABLE";
+}
+
+function isLocalhostDbUrl(url: string): boolean {
+  return (
+    !url ||
+    url.includes("localhost") ||
+    url.includes("127.0.0.1") ||
+    url.includes("::1")
+  );
+}
 
 function getWritableStorePath(): { dir: string; file: string } | null {
   const candidates =
@@ -708,33 +754,98 @@ async function resolveStorageMode(): Promise<"postgres" | "fallback"> {
     activeMode = "fallback";
     return "fallback";
   }
-  if (configured === "postgres") {
-    activeMode = "postgres";
-    return "postgres";
-  }
 
   const dbUrl = process.env.DATABASE_URL || "";
-  if (
-    process.env.VERCEL === "1" &&
-    (!dbUrl || dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1"))
-  ) {
+  const isVercel = process.env.VERCEL === "1";
+
+  if (configured !== "postgres" && isVercel && isLocalhostDbUrl(dbUrl)) {
     activeMode = "fallback";
     return "fallback";
   }
 
-  if (activeMode && Date.now() - lastPgCheckAt < 30_000) {
-    return activeMode;
+  if (activeMode === "postgres" && Date.now() - lastPgCheckAt < 15_000) {
+    return "postgres";
   }
+
+  const mustUsePostgres =
+    configured === "postgres" || (isVercel && !isLocalhostDbUrl(dbUrl));
 
   lastPgCheckAt = Date.now();
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      await ensurePostgresSeeded();
+      activeMode = "postgres";
+      return "postgres";
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+  }
+
+  activeMode = "fallback";
+
+  if (mustUsePostgres) {
+    const msg =
+      lastError instanceof Error ? lastError.message : String(lastError || "");
+    const code = (lastError as { code?: string })?.code;
+    if (
+      code === "P2021" ||
+      msg.includes("does not exist") ||
+      msg.includes("relation")
+    ) {
+      throw new DatabasePersistenceError(
+        "DB_SCHEMA_MISSING",
+        "Database is connected but tables are missing. Run `npx prisma migrate deploy` against your DATABASE_URL."
+      );
+    }
+    throw new DatabasePersistenceError(
+      "DB_UNREACHABLE",
+      "PostgreSQL database is waking up or unreachable right now. Please retry in a few seconds."
+    );
+  }
+
+  return "fallback";
+}
+
+async function importMissingLocalUsersToPostgres(): Promise<void> {
+  if (localImportDone || process.env.VERCEL === "1") return;
+  localImportDone = true;
+
   try {
-    await prisma.$queryRaw`SELECT 1`;
-    await ensurePostgresSeeded();
-    activeMode = "postgres";
-    return "postgres";
-  } catch {
-    activeMode = "fallback";
-    return "fallback";
+    const localFile = path.join(LOCAL_DATA_DIR, "buscare-store.json");
+    if (!fs.existsSync(localFile)) return;
+    const raw = fs.readFileSync(localFile, "utf8");
+    const parsed = JSON.parse(raw) as Partial<FallbackStore>;
+    if (!Array.isArray(parsed.users) || parsed.users.length === 0) return;
+
+    for (const u of parsed.users) {
+      if (!u?.email || !u?.password) continue;
+      const normalizedEmail = u.email.trim().toLowerCase();
+      await prisma.user.upsert({
+        where: { email: normalizedEmail },
+        update: {},
+        create: {
+          fullName: (u.name || "BusCare Passenger").trim(),
+          email: normalizedEmail,
+          phone: u.phone?.trim() || null,
+          passwordHash: u.password,
+          role: normalizeUserRole(u.role),
+          isActive: u.isActive !== false,
+          isDemo: Boolean(u.isDemo),
+          tokenVersion: u.tokenVersion ?? 0,
+          departmentId: u.departmentId ?? null,
+          depotId: u.depotId ?? null,
+          responseTeamId: u.responseTeamId ?? null,
+        },
+      });
+    }
+  } catch (err) {
+    console.warn("[BusCare DB] Skipped local store user import:", err);
   }
 }
 
@@ -842,16 +953,49 @@ async function ensurePostgresSeeded(): Promise<void> {
       });
     }
   }
+
+  await importMissingLocalUsersToPostgres();
+}
+
+export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
+  const dbUrl = process.env.DATABASE_URL || "";
+  const isVercel = process.env.VERCEL === "1";
+  const databaseConfigured = Boolean(dbUrl) && (!isVercel || !isLocalhostDbUrl(dbUrl));
+
+  try {
+    const mode = await resolveStorageMode();
+    const ephemeralServerless = isVercel && mode === "fallback";
+    return {
+      mode,
+      persistent: !ephemeralServerless,
+      databaseConfigured,
+      ephemeralServerless,
+      reason:
+        mode === "postgres"
+          ? "POSTGRES_CONNECTED"
+          : ephemeralServerless
+          ? "VERCEL_EPHEMERAL_NO_DB"
+          : "LOCAL_FILE_FALLBACK",
+    };
+  } catch {
+    return {
+      mode: "fallback",
+      persistent: false,
+      databaseConfigured,
+      ephemeralServerless: isVercel,
+      reason: "DB_UNREACHABLE",
+    };
+  }
 }
 
 export async function getStorageInfo(): Promise<{
   mode: "postgres" | "fallback";
   databaseConfigured: boolean;
 }> {
-  const mode = await resolveStorageMode();
+  const diag = await getStorageDiagnostics();
   return {
-    mode,
-    databaseConfigured: Boolean(process.env.DATABASE_URL),
+    mode: diag.mode,
+    databaseConfigured: diag.databaseConfigured,
   };
 }
 
@@ -1085,22 +1229,37 @@ export async function createUser(input: {
   const role: UserRole = input.role || "PASSENGER";
   const mode = await resolveStorageMode();
 
+  if (mode === "fallback" && process.env.VERCEL === "1") {
+    throw new DatabasePersistenceError(
+      "NO_CLOUD_DB",
+      "Account registration is disabled until a persistent cloud PostgreSQL DATABASE_URL is configured in Vercel Environment Variables. Without a cloud database, newly registered accounts cannot persist across sessions."
+    );
+  }
+
   if (mode === "postgres") {
-    const u = await prisma.user.create({
-      data: {
-        fullName: input.name.trim(),
-        email: normalized,
-        phone: input.phone?.trim() || null,
-        passwordHash: input.passwordHash,
-        role,
-        isActive: true,
-        isDemo: false,
-        tokenVersion: 0,
-        departmentId: input.departmentId ?? null,
-        depotId: input.depotId ?? null,
-        responseTeamId: input.responseTeamId ?? null,
-      },
-    });
+    let u;
+    try {
+      u = await prisma.user.create({
+        data: {
+          fullName: input.name.trim(),
+          email: normalized,
+          phone: input.phone?.trim() || null,
+          passwordHash: input.passwordHash,
+          role,
+          isActive: true,
+          isDemo: false,
+          tokenVersion: 0,
+          departmentId: input.departmentId ?? null,
+          depotId: input.depotId ?? null,
+          responseTeamId: input.responseTeamId ?? null,
+        },
+      });
+    } catch (err: unknown) {
+      if ((err as { code?: string })?.code === "P2002") {
+        throw new DuplicateEmailError();
+      }
+      throw err;
+    }
     return {
       id: u.id,
       name: u.fullName,

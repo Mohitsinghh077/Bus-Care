@@ -1,9 +1,10 @@
 "use client";
 
-import React, { Suspense, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  AlertTriangle,
   ArrowRight,
   Building2,
   CheckCircle2,
@@ -37,6 +38,22 @@ function LoginForm() {
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [ephemeralNotice, setEphemeralNotice] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/health", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data?.ephemeralServerless) {
+          setEphemeralNotice(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function submitCredentials(
     targetEmail: string,
@@ -148,6 +165,21 @@ function LoginForm() {
         </div>
 
         <div className="rounded-3xl bg-white p-6 sm:p-8 border border-slate-200 shadow-xl shadow-slate-900/5">
+          {ephemeralNotice && (
+            <div className="mb-5 flex items-start gap-2.5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs font-medium text-amber-950">
+              <AlertTriangle className="h-4.5 w-4.5 shrink-0 text-amber-600 mt-0.5" />
+              <div>
+                <p className="font-bold">Cloud Database Not Connected on Vercel</p>
+                <p className="mt-0.5 leading-relaxed">
+                  Custom registered accounts require a persistent PostgreSQL{" "}
+                  <code className="font-mono font-semibold">DATABASE_URL</code>{" "}
+                  in Vercel Environment Variables. Use the 1-Click Demo buttons
+                  below until your database is linked.
+                </p>
+              </div>
+            </div>
+          )}
+
           {resetSuccess && (
             <div className="mb-5 flex items-center gap-2 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm font-medium text-emerald-800">
               <CheckCircle2 className="h-4.5 w-4.5 shrink-0 text-emerald-600" />

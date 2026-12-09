@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { loginSchema } from "@/lib/auth-validation";
-import { createSessionRecord, findUserByEmail } from "@/lib/db";
+import {
+  createSessionRecord,
+  DatabasePersistenceError,
+  findUserByEmail,
+} from "@/lib/db";
 import {
   isSameOriginRequest,
   setSessionCookie,
@@ -141,6 +145,12 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
+    if (error instanceof DatabasePersistenceError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: 503 }
+      );
+    }
     console.error("[POST /api/auth/login] Error:", error);
     return NextResponse.json(
       {
