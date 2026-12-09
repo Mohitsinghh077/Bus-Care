@@ -1,6 +1,15 @@
 import { reverseGeocodeNominatim } from "./geocoding";
 
 export const LOW_ACCURACY_THRESHOLD_METERS = 250;
+const LAST_VERIFIED_BACKUP_KEY = "buscare:last_verified_backup";
+
+export interface BackupLocationSnapshot {
+  latitude: number;
+  longitude: number;
+  placeName: string | null;
+  accuracyMeters: number | null;
+  capturedAt: string;
+}
 
 export interface DeviceLocationResult {
   ok: true;
@@ -25,11 +34,119 @@ export interface DeviceLocationError {
   message: string;
 }
 
+export function getLastVerifiedBackup(): BackupLocationSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LAST_VERIFIED_BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BackupLocationSnapshot>;
+    if (
+      typeof parsed.latitude !== "number" ||
+      typeof parsed.longitude !== "number" ||
+      !Number.isFinite(parsed.latitude) ||
+      !Number.isFinite(parsed.longitude) ||
+      typeof parsed.capturedAt !== "string"
+    ) {
+      return null;
+    }
+    return {
+      latitude: parsed.latitude,
+      longitude: parsed.longitude,
+      placeName: typeof parsed.placeName === "string" ? parsed.placeName : null,
+      accuracyMeters:
+        typeof parsed.accuracyMeters === "number" ? parsed.accuracyMeters : null,
+      capturedAt: parsed.capturedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastVerifiedBackup(snapshot: BackupLocationSnapshot): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      LAST_VERIFIED_BACKUP_KEY,
+      JSON.stringify(snapshot)
+    );
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
 function getCurrentPositionPromise(
   options: PositionOptions
 ): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
     navigator.geolocation.getCurrentPosition(resolve, reject, options);
+  });
+}
+
+/**
+ * On smartphones offline (without cellular/Wi-Fi A-GPS), a single getCurrentPosition()
+ * call can fail before the GNSS hardware locks satellites. watchPosition() keeps the
+ * hardware receiver active briefly to capture the first valid fix.
+ */
+function watchPositionOncePromise(
+  options: PositionOptions,
+  maxWaitMs: number,
+  signal?: AbortSignal
+): Promise<GeolocationPosition> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject({ code: 0, message: "Aborted" });
+      return;
+    }
+
+    let settled = false;
+    let lastErr: GeolocationPositionError | null = null;
+    let watchId: number | null = null;
+
+    const cleanup = () => {
+      if (watchId !== null) {
+        try {
+          navigator.geolocation.clearWatch(watchId);
+        } catch {}
+        watchId = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject({ code: 0, message: "Aborted" });
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(lastErr || { code: 3, message: "Watch timeout" });
+    }, maxWaitMs);
+
+    watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        resolve(pos);
+      },
+      (err) => {
+        lastErr = err;
+        if (err.code === 1 && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          cleanup();
+          reject(err);
+        }
+      },
+      options
+    );
   });
 }
 
@@ -47,8 +164,8 @@ export function isNearbyCoordinates(
 }
 
 /**
- * Always requests a fresh device GPS reading using navigator.geolocation.getCurrentPosition
- * with maximumAge: 0. Never returns hardcoded coordinates or previously saved localStorage locations.
+ * Always requests a fresh device GPS reading using navigator.geolocation.getCurrentPosition /
+ * watchPosition with maximumAge: 0. Never returns hardcoded or cached locations as fresh GPS.
  */
 export async function detectDeviceLocation(options?: {
   signal?: AbortSignal;
@@ -61,7 +178,7 @@ export async function detectDeviceLocation(options?: {
     capturedAt: string;
   }) => void;
 }): Promise<DeviceLocationResult | DeviceLocationError> {
-  // Scrub any legacy cached location key from older app versions so stale data never lingers
+  // Scrub any legacy cached auto-location key from older app versions
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem("buscare:last_device_location");
@@ -97,7 +214,7 @@ export async function detectDeviceLocation(options?: {
     position = await getCurrentPositionPromise({
       enableHighAccuracy: true,
       maximumAge: 0,
-      timeout: 20000,
+      timeout: 10000,
     });
   } catch (err) {
     lastGeoError = err as GeolocationPositionError;
@@ -111,14 +228,38 @@ export async function detectDeviceLocation(options?: {
     };
   }
 
-  // 2. Fallback only when high-accuracy failed/timed out (never bypass permission denial),
-  //    still enforcing maximumAge: 0 so an old cached position is never returned.
+  // 2. Warm GNSS watch fallback for offline mobile receivers (skip if permission denied)
+  if (!position && lastGeoError?.code !== 1) {
+    try {
+      position = await watchPositionOncePromise(
+        {
+          enableHighAccuracy: true,
+          maximumAge: 0,
+          timeout: 10000,
+        },
+        10000,
+        options?.signal
+      );
+    } catch (err) {
+      lastGeoError = err as GeolocationPositionError;
+    }
+  }
+
+  if (options?.signal?.aborted) {
+    return {
+      ok: false,
+      code: "ABORTED",
+      message: "Location request cancelled by a newer refresh.",
+    };
+  }
+
+  // 3. Standard-accuracy fallback (still maximumAge: 0 so cached positions are never reused)
   if (!position && lastGeoError?.code !== 1) {
     try {
       position = await getCurrentPositionPromise({
         enableHighAccuracy: false,
         maximumAge: 0,
-        timeout: 10000,
+        timeout: 6000,
       });
     } catch (err) {
       lastGeoError = err as GeolocationPositionError;
@@ -140,7 +281,7 @@ export async function detectDeviceLocation(options?: {
         ok: false,
         code: "PERMISSION_DENIED",
         message:
-          "Unable to detect current location: GPS permission denied. Allow location access in your browser/device settings or enter location manually.",
+          "GPS permission denied. Allow location access in your browser/device settings or enter location manually.",
       };
     }
     if (lastGeoError?.code === 3) {
@@ -148,16 +289,16 @@ export async function detectDeviceLocation(options?: {
         ok: false,
         code: "TIMEOUT",
         message: !isOnline
-          ? "Unable to detect current location: GPS signal timed out while offline. Move to an open sky area and tap Refresh My Location, or enter manually."
-          : "Unable to detect current location: Location request timed out. Ensure device Location Services are enabled and tap Refresh My Location.",
+          ? "Offline GPS signal timed out. On phones, step near a window/outdoors for satellite lock. Laptops/PCs without a GPS chip require internet — use manual entry or your last verified position below."
+          : "Location request timed out. Ensure device Location Services are enabled and tap Refresh My Location.",
       };
     }
     return {
       ok: false,
       code: "UNAVAILABLE",
       message: !isOnline
-        ? "Unable to detect current location: Internet is unavailable and hardware GPS could not obtain a fix. Enter your location manually or retry outdoors."
-        : "Unable to detect current location: Device GPS/location services are unavailable. Enable Location Services or enter manually.",
+        ? "Offline device GPS unavailable: this device could not obtain a satellite fix without internet (desktop/laptop browsers rely on Wi-Fi location services). Enter your location manually or load your last verified position below."
+        : "Device GPS/location services are unavailable. Enable Windows/device Location Services or enter manually.",
     };
   }
 
@@ -203,6 +344,15 @@ export async function detectDeviceLocation(options?: {
       message: "Location request cancelled by a newer refresh.",
     };
   }
+
+  // Record explicit backup snapshot (only offered as an explicit opt-in stale fallback if GPS fails later)
+  saveLastVerifiedBackup({
+    latitude,
+    longitude,
+    placeName,
+    accuracyMeters,
+    capturedAt,
+  });
 
   return {
     ok: true,

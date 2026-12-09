@@ -100,7 +100,7 @@ export async function reverseGeocodeNominatim(
   // 1. In browser contexts, use BusCare's /api/geocode/reverse proxy (compliant User-Agent + no-store)
   if (typeof window !== "undefined") {
     const proxyController = new AbortController();
-    const proxyTimeout = setTimeout(() => proxyController.abort(), 5500);
+    const proxyTimeout = setTimeout(() => proxyController.abort(), 4000);
     const onAbort = () => proxyController.abort();
     externalSignal?.addEventListener("abort", onAbort, { once: true });
 
@@ -122,10 +122,15 @@ export async function reverseGeocodeNominatim(
         if (proxyData.placeName) {
           return proxyData.placeName;
         }
+      } else if (proxyRes.status >= 502) {
+        // Backend already tried Nominatim and could not reach it (likely offline on dead Wi-Fi)
+        return null;
       }
     } catch {
-      if (externalSignal?.aborted) return null;
-      // Fall through to direct OpenStreetMap Nominatim request
+      if (externalSignal?.aborted || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        return null;
+      }
+      // Fall through to direct OpenStreetMap Nominatim request only if not offline
     } finally {
       clearTimeout(proxyTimeout);
       externalSignal?.removeEventListener("abort", onAbort);

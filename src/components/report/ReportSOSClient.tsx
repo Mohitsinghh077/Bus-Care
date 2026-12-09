@@ -21,7 +21,11 @@ import {
 } from "lucide-react";
 import { useBusCare } from "@/components/providers/BusCareProvider";
 import { SosSideIllustration } from "@/components/illustrations/SosSideIllustration";
-import { detectDeviceLocation } from "@/lib/device-location";
+import {
+  detectDeviceLocation,
+  getLastVerifiedBackup,
+  type BackupLocationSnapshot,
+} from "@/lib/device-location";
 import {
   isCoordinatePlaceholder,
   reverseGeocodeNominatim,
@@ -30,6 +34,7 @@ import { getAllLocalIncidents, localRecordToDTO } from "@/lib/offline-db";
 import { submitSOSReport } from "@/lib/sync-engine";
 import {
   EMERGENCY_TYPES,
+  formatRelativeTime,
   type IncidentDTO,
   type PublicUser,
 } from "@/lib/types";
@@ -45,6 +50,7 @@ type DetectionStatus =
   | "ready"
   | "low-accuracy"
   | "geocode-failed"
+  | "stale"
   | "manual"
   | "error";
 
@@ -77,6 +83,11 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
   } | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [geocodeNotice, setGeocodeNotice] = useState<string | null>(null);
+  const [backupSnapshot, setBackupSnapshot] =
+    useState<BackupLocationSnapshot | null>(null);
+  const [manualCoordsOpen, setManualCoordsOpen] = useState(false);
+  const [manualLatInput, setManualLatInput] = useState("");
+  const [manualLngInput, setManualLngInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [submittedResult, setSubmittedResult] = useState<{
@@ -112,6 +123,10 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
       setLatitude(null);
       setLongitude(null);
       setGpsMeta(null);
+      setBackupSnapshot(null);
+      setManualCoordsOpen(false);
+      setManualLatInput("");
+      setManualLngInput("");
       setFormError(null);
       setGpsError(null);
       setGeocodeNotice(null);
@@ -145,6 +160,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
         setLocation("");
         setDetectionStatus("error");
         setGpsError(result.message);
+        setBackupSnapshot(getLastVerifiedBackup());
         if (!opts?.silent) {
           showToast({
             type: "warning",
@@ -469,6 +485,13 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
             Manual Location Entry
           </span>
         );
+      case "stale":
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+            <AlertTriangle className="h-3 w-3 text-amber-700" />
+            Stale / Previous Location
+          </span>
+        );
       case "error":
         return (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-red-50 border border-red-200 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
@@ -717,31 +740,83 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
                 </div>
               </div>
 
-              {/* Latitude & Longitude in a clean 2-column layout */}
+              {/* Latitude & Longitude in a clean 2-column layout (editable in manual fallback mode) */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-2.5">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     Latitude
                   </p>
-                  <p className="mt-0.5 text-sm font-bold font-mono tabular-nums text-[#101C35]">
-                    {detectionStatus === "detecting-gps"
-                      ? "Detecting..."
-                      : latitude !== null
-                      ? latitude.toFixed(6)
-                      : "Not detected"}
-                  </p>
+                  {manualCoordsOpen ? (
+                    <input
+                      type="number"
+                      step="any"
+                      min={-90}
+                      max={90}
+                      value={manualLatInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setManualLatInput(raw);
+                        const num = Number(raw);
+                        setLatitude(
+                          raw.trim() !== "" &&
+                            Number.isFinite(num) &&
+                            num >= -90 &&
+                            num <= 90
+                            ? Number(num.toFixed(6))
+                            : null
+                        );
+                        setDetectionStatus("manual");
+                      }}
+                      placeholder="e.g. 31.253023"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-mono font-bold text-[#101C35] focus:border-[#FF6B4A] focus:outline-none"
+                    />
+                  ) : (
+                    <p className="mt-0.5 text-sm font-bold font-mono tabular-nums text-[#101C35]">
+                      {detectionStatus === "detecting-gps"
+                        ? "Detecting..."
+                        : latitude !== null
+                        ? latitude.toFixed(6)
+                        : "Not detected"}
+                    </p>
+                  )}
                 </div>
                 <div className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-2.5">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     Longitude
                   </p>
-                  <p className="mt-0.5 text-sm font-bold font-mono tabular-nums text-[#101C35]">
-                    {detectionStatus === "detecting-gps"
-                      ? "Detecting..."
-                      : longitude !== null
-                      ? longitude.toFixed(6)
-                      : "Not detected"}
-                  </p>
+                  {manualCoordsOpen ? (
+                    <input
+                      type="number"
+                      step="any"
+                      min={-180}
+                      max={180}
+                      value={manualLngInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setManualLngInput(raw);
+                        const num = Number(raw);
+                        setLongitude(
+                          raw.trim() !== "" &&
+                            Number.isFinite(num) &&
+                            num >= -180 &&
+                            num <= 180
+                            ? Number(num.toFixed(6))
+                            : null
+                        );
+                        setDetectionStatus("manual");
+                      }}
+                      placeholder="e.g. 75.696402"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-mono font-bold text-[#101C35] focus:border-[#FF6B4A] focus:outline-none"
+                    />
+                  ) : (
+                    <p className="mt-0.5 text-sm font-bold font-mono tabular-nums text-[#101C35]">
+                      {detectionStatus === "detecting-gps"
+                        ? "Detecting..."
+                        : longitude !== null
+                        ? longitude.toFixed(6)
+                        : "Not detected"}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -768,7 +843,7 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
                   </div>
                   <div className="flex items-center justify-between sm:justify-end sm:gap-2">
                     <span className="font-semibold text-slate-500">
-                      Last Updated:
+                      {detectionStatus === "stale" ? "Recorded (OLD):" : "Last Updated:"}
                     </span>
                     <span className="font-mono font-semibold text-[#101C35]">
                       {new Date(gpsMeta.capturedAt).toLocaleString()}
@@ -778,19 +853,72 @@ export function ReportSOSClient({ user }: ReportSOSClientProps) {
               )}
 
               {gpsError && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2.5 text-xs text-red-900">
-                  <div>
-                    <p className="font-bold">Unable to detect current location</p>
-                    <p className="mt-0.5 text-red-800">{gpsError}</p>
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-3 text-xs text-red-900 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                    <div>
+                      <p className="font-bold">GPS Unavailable</p>
+                      <p className="mt-0.5 text-red-800 leading-relaxed">
+                        {gpsError}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshLocation()}
+                      className="shrink-0 inline-flex items-center justify-center gap-1 rounded-lg bg-[#EF4444] hover:bg-red-600 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Refresh My Location
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleRefreshLocation()}
-                    className="shrink-0 inline-flex items-center justify-center gap-1 rounded-lg bg-[#EF4444] hover:bg-red-600 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    Refresh My Location
-                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-red-200/70">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualCoordsOpen((prev) => !prev);
+                        setDetectionStatus("manual");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-[#101C35] cursor-pointer"
+                    >
+                      {manualCoordsOpen
+                        ? "Hide Manual Coordinates"
+                        : "Enter Coordinates Manually"}
+                    </button>
+
+                    {backupSnapshot && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          userEditedLocationRef.current = true;
+                          setLatitude(backupSnapshot.latitude);
+                          setLongitude(backupSnapshot.longitude);
+                          setLocation(
+                            backupSnapshot.placeName ||
+                              "Place name unavailable offline"
+                          );
+                          setGpsMeta({
+                            accuracyMeters: backupSnapshot.accuracyMeters,
+                            lowAccuracy: true,
+                            capturedAt: backupSnapshot.capturedAt,
+                          });
+                          setDetectionStatus("stale");
+                          setGpsError(null);
+                          setManualCoordsOpen(false);
+                          setGeocodeNotice(
+                            `OLD / STALE location loaded from ${new Date(
+                              backupSnapshot.capturedAt
+                            ).toLocaleTimeString()} (${formatRelativeTime(
+                              backupSnapshot.capturedAt
+                            )}). Update the place name above if the bus has moved.`
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2.5 py-1.5 text-[11px] font-bold text-amber-900 cursor-pointer"
+                      >
+                        Use Last Verified Location (
+                        {formatRelativeTime(backupSnapshot.capturedAt)} • OLD)
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
