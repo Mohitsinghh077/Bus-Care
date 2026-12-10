@@ -2,10 +2,14 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { cookies, headers } from "next/headers";
 import {
+  ACCOUNT_VAULT_COOKIE_NAME,
+  decryptAccountVaultToken,
+  encryptAccountVaultToken,
   SESSION_COOKIE_NAME,
   signSessionToken,
   verifySessionToken,
   type SessionPayload,
+  type VaultUserRecord,
 } from "./jwt";
 
 export async function hashPassword(password: string): Promise<string> {
@@ -89,4 +93,43 @@ export async function getSessionUser(): Promise<SessionPayload | null> {
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   if (!token) return null;
   return verifySessionToken(token);
+}
+
+export async function readAccountVaultCookie(): Promise<VaultUserRecord[]> {
+  try {
+    const cookieStore = await cookies();
+    const token = cookieStore.get(ACCOUNT_VAULT_COOKIE_NAME)?.value;
+    if (!token) return [];
+    return decryptAccountVaultToken(token);
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertAccountVaultCookie(
+  record: VaultUserRecord
+): Promise<void> {
+  try {
+    const existing = await readAccountVaultCookie();
+    const normalizedEmail = record.email.trim().toLowerCase();
+    const filtered = existing.filter(
+      (u) => u.email.trim().toLowerCase() !== normalizedEmail && u.id !== record.id
+    );
+    filtered.push({
+      ...record,
+      email: normalizedEmail,
+    });
+    const encrypted = await encryptAccountVaultToken(filtered);
+    const cookieStore = await cookies();
+    const secure = await isHttpsRequest();
+    cookieStore.set(ACCOUNT_VAULT_COOKIE_NAME, encrypted, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure,
+      path: "/",
+      maxAge: 60 * 60 * 24 * 90,
+    });
+  } catch {
+    // Ignore cookie errors when called outside HTTP request lifecycle (e.g. seed scripts)
+  }
 }

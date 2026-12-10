@@ -1,10 +1,9 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Eye,
@@ -34,22 +33,6 @@ export default function RegisterPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const [ephemeralBlocked, setEphemeralBlocked] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    fetch("/api/health", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (active && data?.ephemeralServerless) {
-          setEphemeralBlocked(true);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const passwordsMatch =
     confirmPassword.length === 0 || password === confirmPassword;
@@ -141,32 +124,6 @@ export default function RegisterPage() {
         </div>
 
         <div className="rounded-3xl bg-white p-6 sm:p-8 border border-slate-200 shadow-xl shadow-slate-900/5">
-          {ephemeralBlocked && (
-            <div className="mb-5 flex items-start gap-2.5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs font-medium text-amber-950">
-              <AlertTriangle className="h-4.5 w-4.5 shrink-0 text-amber-600 mt-0.5" />
-              <div className="space-y-1.5">
-                <p className="font-bold">
-                  Cloud Database Required to Save New Accounts
-                </p>
-                <p className="leading-relaxed">
-                  This deployment does not have a persistent PostgreSQL{" "}
-                  <code className="font-mono font-semibold">DATABASE_URL</code>{" "}
-                  configured in Vercel yet, so new accounts cannot be stored
-                  permanently. Add a Neon or Supabase{" "}
-                  <code className="font-mono font-semibold">DATABASE_URL</code>{" "}
-                  in Vercel Environment Variables, or sign in with the Demo
-                  Passenger account.
-                </p>
-                <Link
-                  href="/login"
-                  className="inline-block font-bold text-[#FF6B4A] hover:underline"
-                >
-                  Go to Demo Sign-In &rarr;
-                </Link>
-              </div>
-            </div>
-          )}
-
           {error && (
             <div
               role="alert"
@@ -357,7 +314,7 @@ export default function RegisterPage() {
 
             <button
               type="submit"
-              disabled={loading || ephemeralBlocked}
+              disabled={loading}
               className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF6B4A] hover:bg-[#f05635] disabled:opacity-60 py-3 text-sm font-semibold text-white shadow-lg shadow-[#FF6B4A]/25 transition-colors cursor-pointer"
             >
               {loading ? "Creating Account..." : "Create Passenger Account"}

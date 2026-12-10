@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
-import { hashOpaqueToken } from "./auth";
+import {
+  hashOpaqueToken,
+  readAccountVaultCookie,
+  upsertAccountVaultCookie,
+} from "./auth";
 import type { SessionPayload } from "./jwt";
 import { prisma } from "./prisma";
 import { publishRealtimeEvent } from "./realtime-bus";
@@ -1005,27 +1009,96 @@ export async function findUserByEmail(email: string): Promise<StoredUser | null>
 
   if (mode === "postgres") {
     const u = await prisma.user.findUnique({ where: { email: normalized } });
-    if (!u) return null;
+    if (u) {
+      return {
+        id: u.id,
+        name: u.fullName,
+        email: u.email,
+        phone: u.phone ?? null,
+        password: u.passwordHash,
+        role: u.role,
+        isActive: u.isActive,
+        isDemo: u.isDemo,
+        tokenVersion: u.tokenVersion,
+        departmentId: u.departmentId,
+        depotId: u.depotId,
+        responseTeamId: u.responseTeamId,
+        createdAt: u.createdAt.toISOString(),
+        updatedAt: u.updatedAt.toISOString(),
+      };
+    }
+
+    // If user created an account in the encrypted vault before Postgres was linked, migrate seamlessly
+    const vaultUsers = await readAccountVaultCookie();
+    const vaultMatch = vaultUsers.find(
+      (v) => v.email.trim().toLowerCase() === normalized
+    );
+    if (!vaultMatch) return null;
+
+    const migrated = await prisma.user.upsert({
+      where: { email: normalized },
+      update: {},
+      create: {
+        fullName: vaultMatch.name,
+        email: normalized,
+        phone: vaultMatch.phone,
+        passwordHash: vaultMatch.passwordHash,
+        role: "PASSENGER",
+        isActive: true,
+        isDemo: false,
+        tokenVersion: vaultMatch.tokenVersion,
+      },
+    });
     return {
-      id: u.id,
-      name: u.fullName,
-      email: u.email,
-      phone: u.phone ?? null,
-      password: u.passwordHash,
-      role: u.role,
-      isActive: u.isActive,
-      isDemo: u.isDemo,
-      tokenVersion: u.tokenVersion,
-      departmentId: u.departmentId,
-      depotId: u.depotId,
-      responseTeamId: u.responseTeamId,
-      createdAt: u.createdAt.toISOString(),
-      updatedAt: u.updatedAt.toISOString(),
+      id: migrated.id,
+      name: migrated.fullName,
+      email: migrated.email,
+      phone: migrated.phone ?? null,
+      password: migrated.passwordHash,
+      role: migrated.role,
+      isActive: migrated.isActive,
+      isDemo: migrated.isDemo,
+      tokenVersion: migrated.tokenVersion,
+      departmentId: migrated.departmentId,
+      depotId: migrated.depotId,
+      responseTeamId: migrated.responseTeamId,
+      createdAt: migrated.createdAt.toISOString(),
+      updatedAt: migrated.updatedAt.toISOString(),
     };
   }
 
   const store = readFallbackStore();
-  return store.users.find((u) => u.email.toLowerCase() === normalized) || null;
+  const localMatch = store.users.find(
+    (u) => u.email.toLowerCase() === normalized
+  );
+  if (localMatch) return localMatch;
+
+  // Recover newly created passenger account from encrypted HTTP-only vault cookie across serverless lambdas
+  const vaultUsers = await readAccountVaultCookie();
+  const vaultMatch = vaultUsers.find(
+    (v) => v.email.trim().toLowerCase() === normalized
+  );
+  if (!vaultMatch) return null;
+
+  const restoredUser: StoredUser = {
+    id: vaultMatch.id,
+    name: vaultMatch.name,
+    email: vaultMatch.email,
+    phone: vaultMatch.phone,
+    password: vaultMatch.passwordHash,
+    role: "PASSENGER",
+    isActive: true,
+    isDemo: false,
+    tokenVersion: vaultMatch.tokenVersion,
+    departmentId: null,
+    depotId: null,
+    responseTeamId: null,
+    createdAt: vaultMatch.createdAt,
+    updatedAt: vaultMatch.createdAt,
+  };
+  store.users.push(restoredUser);
+  writeFallbackStore(store);
+  return restoredUser;
 }
 
 export async function findUserById(
@@ -1097,6 +1170,30 @@ export async function findUserById(
       depotId: u.depotId ?? null,
       responseTeamId: u.responseTeamId ?? null,
       createdAt: u.createdAt,
+    };
+  }
+  const vaultUsers = await readAccountVaultCookie();
+  const vaultMatch = vaultUsers.find((v) => v.id === id);
+  if (vaultMatch) {
+    if (
+      sessionFallback &&
+      typeof sessionFallback.tokenVersion === "number" &&
+      vaultMatch.tokenVersion !== sessionFallback.tokenVersion
+    ) {
+      return null;
+    }
+    return {
+      id: vaultMatch.id,
+      name: vaultMatch.name,
+      email: vaultMatch.email,
+      phone: vaultMatch.phone,
+      role: "PASSENGER",
+      isActive: true,
+      isDemo: false,
+      departmentId: null,
+      depotId: null,
+      responseTeamId: null,
+      createdAt: vaultMatch.createdAt,
     };
   }
   if (sessionFallback && sessionFallback.userId === id) {
@@ -1229,13 +1326,6 @@ export async function createUser(input: {
   const role: UserRole = input.role || "PASSENGER";
   const mode = await resolveStorageMode();
 
-  if (mode === "fallback" && process.env.VERCEL === "1") {
-    throw new DatabasePersistenceError(
-      "NO_CLOUD_DB",
-      "Account registration is disabled until a persistent cloud PostgreSQL DATABASE_URL is configured in Vercel Environment Variables. Without a cloud database, newly registered accounts cannot persist across sessions."
-    );
-  }
-
   if (mode === "postgres") {
     let u;
     try {
@@ -1295,6 +1385,19 @@ export async function createUser(input: {
   };
   store.users.push(newUser);
   writeFallbackStore(store);
+
+  if (role === "PASSENGER") {
+    await upsertAccountVaultCookie({
+      id: newUser.id,
+      name: newUser.name,
+      email: newUser.email,
+      phone: newUser.phone ?? null,
+      passwordHash: newUser.password,
+      tokenVersion: 0,
+      createdAt: newUser.createdAt,
+    });
+  }
+
   return {
     id: newUser.id,
     name: newUser.name,
@@ -1551,6 +1654,19 @@ export async function consumePasswordResetToken(
   }
 
   writeFallbackStore(store);
+
+  if (normalizeUserRole(user.role) === "PASSENGER") {
+    await upsertAccountVaultCookie({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      phone: user.phone ?? null,
+      passwordHash: user.password,
+      tokenVersion: user.tokenVersion ?? 0,
+      createdAt: user.createdAt,
+    });
+  }
+
   return { ok: true, email: user.email };
 }
 
